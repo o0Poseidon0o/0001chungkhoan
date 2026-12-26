@@ -1,18 +1,21 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Briefcase,
   FlaskConical,
   GraduationCap,
+  KeyRound,
   LineChart,
   ShieldCheck,
 } from 'lucide-react';
 import { AcademyHub } from './components/AcademyHub';
+import { AISettingsModal } from './components/AISettingsModal';
 import { BacktestLab } from './components/BacktestLab';
 import { MarketLab } from './components/MarketLab';
 import { PaperTradingLab } from './components/PaperTradingLab';
 import {
   closePaperTradeManual,
   computePortfolioStats,
+  computeSelfLearningStats,
   loadAISettings,
   loadCompletedLessons,
   loadPortfolio,
@@ -21,6 +24,7 @@ import {
   saveAISettings,
   saveCompletedLessons,
   syncPortfolioWithQuotes,
+  type OpenTradeInput,
 } from './store/localStore';
 import type { LocalAISettings, LocalPaperPortfolio, TickData } from './types';
 
@@ -32,8 +36,10 @@ export function App() {
   const [portfolio, setPortfolio] = useState<LocalPaperPortfolio>(() => loadPortfolio());
   const [completedLessons, setCompletedLessons] = useState<string[]>(() => loadCompletedLessons());
   const [aiSettings, setAiSettings] = useState<LocalAISettings>(() => loadAISettings());
+  const [showAIModal, setShowAIModal] = useState<boolean>(false);
 
-  const stats = computePortfolioStats(portfolio);
+  const stats = useMemo(() => computePortfolioStats(portfolio), [portfolio]);
+  const selfLearning = useMemo(() => computeSelfLearningStats(portfolio), [portfolio]);
 
   const handleCompleteLesson = (id: string) => {
     if (completedLessons.includes(id)) return;
@@ -47,7 +53,7 @@ export function App() {
     saveAISettings(next);
   };
 
-  const handleOpenPaperTrade = (params: Parameters<typeof openPaperTrade>[1]) => {
+  const handleOpenPaperTrade = (params: OpenTradeInput) => {
     setPortfolio((prev) => openPaperTrade(prev, params));
   };
 
@@ -67,13 +73,13 @@ export function App() {
     { id: 'market', label: 'Biểu Đồ & AI', icon: LineChart },
     {
       id: 'academy',
-      label: 'Học Viện Chứng Khoán',
+      label: 'Học Viện & Từ Điển',
       icon: GraduationCap,
       badge: `${completedLessons.length}/6`,
     },
     {
       id: 'paper',
-      label: 'Giả Lập Tiền Ảo',
+      label: 'Giả Lập & AI Tự Học',
       icon: Briefcase,
       badge: stats.openCount > 0 ? `${stats.openCount}` : undefined,
     },
@@ -94,40 +100,56 @@ export function App() {
                 StockSense Academy
               </h1>
               <p className="text-[11px] text-slate-400">
-                Học & Thực Hành Chứng Khoán Thông Minh (VN • Mỹ • Đa thị trường)
+                Học &amp; Thực Hành Chứng Khoán Thông Minh (VN • Mỹ • Crypto • AI Tự Học)
               </p>
             </div>
           </div>
 
-          <nav className="flex flex-wrap items-center gap-1">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => setActiveTab(item.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition ${
-                    active
-                      ? 'bg-emerald-500 text-slate-950 font-bold shadow-sm'
-                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
-                  }`}
-                >
-                  <Icon className="h-4 w-4" />
-                  <span>{item.label}</span>
-                  {item.badge && (
-                    <span
-                      className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-                        active ? 'bg-slate-950/20 text-slate-950' : 'bg-slate-800 text-emerald-300'
-                      }`}
-                    >
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <nav className="flex flex-wrap items-center gap-1">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => setActiveTab(item.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition ${
+                      active
+                        ? 'bg-emerald-500 text-slate-950 font-bold shadow-sm'
+                        : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                    }`}
+                  >
+                    <Icon className="h-4 w-4" />
+                    <span>{item.label}</span>
+                    {item.badge && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                          active ? 'bg-slate-950/20 text-slate-950' : 'bg-slate-800 text-emerald-300'
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            <button
+              onClick={() => setShowAIModal(true)}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                aiSettings.apiKey
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                  : 'border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+              }`}
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {aiSettings.apiKey
+                ? `AI: ${aiSettings.provider.toUpperCase()}`
+                : 'API Gemini / Claude'}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -138,7 +160,8 @@ export function App() {
             symbol={symbol}
             onSymbolChange={setSymbol}
             aiSettings={aiSettings}
-            onSaveAISettings={handleSaveAISettings}
+            onOpenAIModal={() => setShowAIModal(true)}
+            selfLearning={selfLearning}
             onOpenPaperTrade={handleOpenPaperTrade}
           />
         )}
@@ -157,6 +180,10 @@ export function App() {
         {activeTab === 'paper' && (
           <PaperTradingLab
             portfolio={portfolio}
+            selfLearning={selfLearning}
+            aiSettings={aiSettings}
+            onOpenAIModal={() => setShowAIModal(true)}
+            onOpenPaperTrade={handleOpenPaperTrade}
             onSyncQuotes={handleSyncQuotes}
             onCloseTrade={handleCloseTrade}
             onReset={handleResetPortfolio}
@@ -170,6 +197,14 @@ export function App() {
         {activeTab === 'backtest' && <BacktestLab defaultSymbol={symbol} />}
       </main>
 
+      {/* Global AI Key Modal (Gemini, Claude, OpenAI, Groq, DeepSeek, OpenRouter) */}
+      <AISettingsModal
+        open={showAIModal}
+        settings={aiSettings}
+        onSave={handleSaveAISettings}
+        onClose={() => setShowAIModal(false)}
+      />
+
       {/* Educational Disclaimer Footer */}
       <footer className="mt-10 border-t border-slate-800/80 bg-slate-950 py-5">
         <div className="mx-auto flex max-w-7xl flex-col items-start justify-between gap-2 px-4 text-xs text-slate-400 sm:flex-row sm:items-center">
@@ -177,8 +212,8 @@ export function App() {
             <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
             <span>
               <strong>Lưu ý giáo dục:</strong> StockSense Academy cung cấp công cụ học phân tích kỹ
-              thuật, quản trị vốn và mô phỏng tiền ảo — <em>không phải</em> khuyến nghị mua/bán hay
-              tư vấn đầu tư tài chính.
+              thuật, từ điển chứng khoán, quản trị vốn và mô phỏng AI tự học — <em>không phải</em>{' '}
+              khuyến nghị mua/bán hay tư vấn đầu tư tài chính.
             </span>
           </div>
           <span className="shrink-0 text-[11px] text-slate-500">

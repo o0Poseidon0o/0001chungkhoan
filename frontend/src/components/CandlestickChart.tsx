@@ -1,18 +1,39 @@
 import { useEffect, useRef } from 'react';
-import { createChart, ColorType, LineStyle, type UTCTimestamp } from 'lightweight-charts';
+import {
+  createChart,
+  ColorType,
+  LineStyle,
+  type SeriesMarker,
+  type Time,
+  type UTCTimestamp,
+} from 'lightweight-charts';
+import { Info } from 'lucide-react';
+import { formatPrice } from '../store/localStore';
 import type { AnalysisData } from '../types';
 
 interface Props {
   analysis: AnalysisData;
   showEmas: boolean;
   showLevels: boolean;
+  showTrendlines: boolean;
+  showMarkers: boolean;
+  showSubCharts: boolean;
 }
 
-export function CandlestickChart({ analysis, showEmas, showLevels }: Props) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
+export function CandlestickChart({
+  analysis,
+  showEmas,
+  showLevels,
+  showTrendlines,
+  showMarkers,
+  showSubCharts,
+}: Props) {
+  const mainRef = useRef<HTMLDivElement | null>(null);
+  const rsiRef = useRef<HTMLDivElement | null>(null);
+  const macdRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const el = containerRef.current;
+    const el = mainRef.current;
     if (!el) return;
 
     const chart = createChart(el, {
@@ -26,12 +47,8 @@ export function CandlestickChart({ analysis, showEmas, showLevels }: Props) {
       },
       width: el.clientWidth,
       height: 430,
-      crosshair: {
-        mode: 0,
-      },
-      rightPriceScale: {
-        borderColor: '#334155',
-      },
+      crosshair: { mode: 0 },
+      rightPriceScale: { borderColor: '#334155' },
       timeScale: {
         borderColor: '#334155',
         timeVisible: true,
@@ -56,15 +73,52 @@ export function CandlestickChart({ analysis, showEmas, showLevels }: Props) {
     }));
     candleSeries.setData(candles);
 
+    if (showMarkers && analysis.chart.markers?.length) {
+      const markers: SeriesMarker<Time>[] = analysis.chart.markers.map((m) => ({
+        time: m.time as UTCTimestamp,
+        position: m.position,
+        color: m.color,
+        shape: m.shape,
+        text: m.text,
+      }));
+      candleSeries.setMarkers(markers);
+    }
+
     if (showEmas) {
       const ema20 = chart.addLineSeries({ color: '#f59e0b', lineWidth: 2, title: 'EMA 20' });
-      ema20.setData(analysis.chart.ema20.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      ema20.setData(
+        analysis.chart.ema20.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
+      );
 
       const ema50 = chart.addLineSeries({ color: '#38bdf8', lineWidth: 2, title: 'EMA 50' });
-      ema50.setData(analysis.chart.ema50.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      ema50.setData(
+        analysis.chart.ema50.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
+      );
 
       const ema200 = chart.addLineSeries({ color: '#a855f7', lineWidth: 2, title: 'EMA 200' });
-      ema200.setData(analysis.chart.ema200.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+      ema200.setData(
+        analysis.chart.ema200.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
+      );
+    }
+
+    if (showTrendlines && analysis.chart.trendlines?.length) {
+      analysis.chart.trendlines.forEach((tl) => {
+        if (tl.points.length < 2) return;
+        const line = chart.addLineSeries({
+          color: tl.color,
+          lineWidth: 2,
+          lineStyle: tl.broken ? LineStyle.Dashed : LineStyle.Solid,
+          title: tl.kind === 'uptrend' ? 'Trend Tăng' : 'Trend Giảm',
+          lastValueVisible: false,
+          priceLineVisible: false,
+        });
+        const sorted = [...tl.points]
+          .sort((a, b) => a.time - b.time)
+          .filter((pt, idx, arr) => idx === 0 || pt.time > arr[idx - 1].time);
+        if (sorted.length >= 2) {
+          line.setData(sorted.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+        }
+      });
     }
 
     if (showLevels) {
@@ -116,46 +170,278 @@ export function CandlestickChart({ analysis, showEmas, showLevels }: Props) {
           axisLabelVisible: true,
           title: 'Chốt lời TP1',
         });
+        if (plan.tp2) {
+          candleSeries.createPriceLine({
+            price: plan.tp2,
+            color: '#4ade80',
+            lineWidth: 1,
+            lineStyle: LineStyle.SparseDotted,
+            axisLabelVisible: true,
+            title: 'TP2',
+          });
+        }
       }
     }
 
     chart.timeScale().fitContent();
 
     const handleResize = () => {
-      if (containerRef.current) {
-        chart.applyOptions({ width: containerRef.current.clientWidth });
-      }
+      if (mainRef.current) chart.applyOptions({ width: mainRef.current.clientWidth });
     };
     window.addEventListener('resize', handleResize);
-
     return () => {
       window.removeEventListener('resize', handleResize);
       chart.remove();
     };
-  }, [analysis, showEmas, showLevels]);
+  }, [analysis, showEmas, showLevels, showTrendlines, showMarkers]);
+
+  // Sub-charts: RSI (14) and MACD Histogram
+  useEffect(() => {
+    if (!showSubCharts) return;
+    const cleanups: Array<() => void> = [];
+
+    if (rsiRef.current && analysis.chart.rsi?.length) {
+      const el = rsiRef.current;
+      const rsiChart = createChart(el, {
+        layout: { background: { type: ColorType.Solid, color: '#0f172a' }, textColor: '#94a3b8' },
+        grid: { vertLines: { color: '#1e293b' }, horzLines: { color: '#1e293b' } },
+        width: el.clientWidth,
+        height: 120,
+        rightPriceScale: { borderColor: '#334155' },
+        timeScale: { borderColor: '#334155', timeVisible: true, secondsVisible: false },
+      });
+      const rsiSeries = rsiChart.addLineSeries({ color: '#38bdf8', lineWidth: 2, title: 'RSI 14' });
+      rsiSeries.setData(
+        analysis.chart.rsi.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
+      );
+      rsiSeries.createPriceLine({
+        price: 70,
+        color: '#f43f5e',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: 'Quá mua 70',
+      });
+      rsiSeries.createPriceLine({
+        price: 30,
+        color: '#10b981',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: 'Quá bán 30',
+      });
+      rsiChart.timeScale().fitContent();
+      const onResize = () => {
+        if (rsiRef.current) rsiChart.applyOptions({ width: rsiRef.current.clientWidth });
+      };
+      window.addEventListener('resize', onResize);
+      cleanups.push(() => {
+        window.removeEventListener('resize', onResize);
+        rsiChart.remove();
+      });
+    }
+
+    if (macdRef.current && analysis.chart.macd_hist?.length) {
+      const el = macdRef.current;
+      const macdChart = createChart(el, {
+        layout: { background: { type: ColorType.Solid, color: '#0f172a' }, textColor: '#94a3b8' },
+        grid: { vertLines: { color: '#1e293b' }, horzLines: { color: '#1e293b' } },
+        width: el.clientWidth,
+        height: 110,
+        rightPriceScale: { borderColor: '#334155' },
+        timeScale: { borderColor: '#334155', timeVisible: true, secondsVisible: false },
+      });
+      const hist = macdChart.addHistogramSeries({ title: 'MACD Hist' });
+      hist.setData(
+        analysis.chart.macd_hist.map((p) => ({
+          time: p.time as UTCTimestamp,
+          value: p.value,
+          color: p.color || (p.value >= 0 ? '#10b981' : '#f43f5e'),
+        }))
+      );
+      macdChart.timeScale().fitContent();
+      const onResize = () => {
+        if (macdRef.current) macdChart.applyOptions({ width: macdRef.current.clientWidth });
+      };
+      window.addEventListener('resize', onResize);
+      cleanups.push(() => {
+        window.removeEventListener('resize', onResize);
+        macdChart.remove();
+      });
+    }
+
+    return () => cleanups.forEach((fn) => fn());
+  }, [analysis, showSubCharts]);
+
+  const digits = analysis.tick.digits ?? 2;
+  const price = analysis.tick.bid;
+  const { ema20, ema50, ema200, rsi, macd_hist, dist_ema20_atr } = analysis.indicators;
+  const sup1 = analysis.support_resistance.supports[0];
+  const res1 = analysis.support_resistance.resistances[0];
 
   return (
-    <div className="relative w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-2 text-xs text-slate-400">
-        <div className="flex items-center gap-3">
-          <span className="font-semibold text-slate-200">
-            {analysis.symbol} ({analysis.entry_tf} / Xu hướng {analysis.trend_tf})
-          </span>
-          <span>{analysis.chart_meta.span_text}</span>
+    <div className="space-y-3">
+      <div className="relative w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-2 text-xs text-slate-400">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="font-semibold text-slate-100">
+              {analysis.symbol} ({analysis.entry_tf} / Xu hướng {analysis.trend_tf})
+            </span>
+            <span>{analysis.chart_meta.span_text}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-[11px]">
+            <span className="flex items-center gap-1">
+              <span className="h-2 w-2 rounded-full bg-amber-400" /> EMA20 (Ngắn)
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="h-2 w-2 rounded-full bg-sky-400" /> EMA50 (Trung)
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="h-2 w-2 rounded-full bg-purple-400" /> EMA200 (Dài)
+            </span>
+          </div>
         </div>
-        <div className="flex items-center gap-3">
-          <span className="flex items-center gap-1">
-            <span className="h-2 w-2 rounded-full bg-amber-400" /> EMA20
-          </span>
-          <span className="flex items-center gap-1">
-            <span className="h-2 w-2 rounded-full bg-sky-400" /> EMA50
-          </span>
-          <span className="flex items-center gap-1">
-            <span className="h-2 w-2 rounded-full bg-purple-400" /> EMA200
-          </span>
+        <div ref={mainRef} className="w-full" />
+
+        {showSubCharts && (
+          <div className="divide-y divide-slate-800 border-t border-slate-800">
+            <div>
+              <div className="flex items-center justify-between bg-slate-950/60 px-3 py-1 text-[11px] text-slate-400">
+                <span>
+                  <strong className="text-sky-300">RSI (14) = {rsi.toFixed(1)}</strong> — Trên 70: Quá
+                  mua (nóng) • Dưới 30: Quá bán (lạnh)
+                </span>
+                <span>
+                  {rsi > 70
+                    ? '🔥 Đang nóng, tránh mua đuổi'
+                    : rsi < 30
+                      ? '❄️ Quá bán sâu, dễ hồi'
+                      : rsi >= 52
+                        ? '💪 Lực mua khỏe'
+                        : rsi <= 48
+                          ? '📉 Lực bán chiếm ưu thế'
+                          : '⚖️ Trung tính'}
+                </span>
+              </div>
+              <div ref={rsiRef} className="w-full" />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between bg-slate-950/60 px-3 py-1 text-[11px] text-slate-400">
+                <span>
+                  <strong className="text-emerald-300">MACD Histogram ({macd_hist})</strong> — Cột
+                  xanh: đà tăng • Cột đỏ: đà giảm
+                </span>
+                <span>{macd_hist >= 0 ? 'Động lượng dương (Phe mua)' : 'Động lượng âm (Phe bán)'}</span>
+              </div>
+              <div ref={macdRef} className="w-full" />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Live Chart Line Decoder ("Các đường trên biểu đồ đang nói lên điều gì?") */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
+        <div className="flex items-center gap-2 text-sm font-bold text-white">
+          <Info className="h-4 w-4 text-sky-400" />
+          Các đường trên biểu đồ đang nói lên điều gì?
+        </div>
+
+        {analysis.chart.ema_explain && (
+          <p className="mt-2 rounded-xl border border-sky-500/20 bg-sky-500/10 p-3 text-xs leading-relaxed text-sky-100">
+            {analysis.chart.ema_explain}
+          </p>
+        )}
+
+        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-amber-400">🟡 Đường Vàng — EMA 20</span>
+              <span className="font-mono text-slate-200">{formatPrice(ema20, digits)}</span>
+            </div>
+            <p className="mt-1 text-[11px] text-slate-400">
+              Nhịp tăng/giảm ngắn hạn. Giá đang{' '}
+              <strong className={price >= ema20 ? 'text-emerald-300' : 'text-rose-300'}>
+                {price >= ema20 ? 'NẰM TRÊN' : 'NẰM DƯỚI'}
+              </strong>{' '}
+              EMA20 ({dist_ema20_atr >= 0 ? '+' : ''}
+              {dist_ema20_atr}×ATR).
+              {Math.abs(dist_ema20_atr) > 2
+                ? ' Giá đang đi khá xa đường Vàng, dễ có nhịp hút hồi.'
+                : ' Giá đang bám sát đường Vàng.'}
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-sky-400">🔵 Đường Xanh — EMA 50</span>
+              <span className="font-mono text-slate-200">{formatPrice(ema50, digits)}</span>
+            </div>
+            <p className="mt-1 text-[11px] text-slate-400">
+              Xu hướng trung hạn. EMA20 đang{' '}
+              <strong className={ema20 >= ema50 ? 'text-emerald-300' : 'text-rose-300'}>
+                {ema20 >= ema50 ? 'nằm trên EMA50 (nghiêng tăng)' : 'nằm dưới EMA50 (nghiêng giảm)'}
+              </strong>
+              .
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-purple-400">🟣 Đường Tím — EMA 200</span>
+              <span className="font-mono text-slate-200">{formatPrice(ema200, digits)}</span>
+            </div>
+            <p className="mt-1 text-[11px] text-slate-400">
+              Ranh giới xu hướng lớn. Giá{' '}
+              <strong className={price >= ema200 ? 'text-emerald-300' : 'text-rose-300'}>
+                {price >= ema200 ? 'trên EMA200 (Thị trường Tăng)' : 'dưới EMA200 (Thị trường Giảm)'}
+              </strong>
+              .
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-emerald-400">┄ Nét đứt Xanh — Hỗ trợ</span>
+              <span className="font-mono text-slate-200">
+                {sup1 ? formatPrice(sup1.price, digits) : 'Chưa rõ'}
+              </span>
+            </div>
+            <p className="mt-1 text-[11px] text-slate-400">
+              Vùng "sàn đỡ giá" nơi phe mua từng nhảy vào đỡ
+              {sup1?.touches ? ` (${sup1.touches} lần chạm)` : ''}. Nguyên tắc: canh Mua gần sàn, đặt
+              SL dưới sàn.
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-rose-400">┄ Nét đứt Đỏ — Kháng cự</span>
+              <span className="font-mono text-slate-200">
+                {res1 ? formatPrice(res1.price, digits) : 'Chưa rõ'}
+              </span>
+            </div>
+            <p className="mt-1 text-[11px] text-slate-400">
+              Vùng "trần cản giá" nơi dễ gặp lực bán chốt lời
+              {res1?.touches ? ` (${res1.touches} lần chạm)` : ''}. Tránh bấm Mua ngay sát trần!
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-teal-300">📐 Trendline & Mũi tên</span>
+              <span className="text-[11px] text-slate-400">
+                {analysis.chart.trendlines?.length || 0} đường
+              </span>
+            </div>
+            <p className="mt-1 text-[11px] text-slate-400">
+              {analysis.chart.trendlines?.length
+                ? analysis.chart.trendlines.map((t) => t.label).join(' • ')
+                : 'Đường chéo nối Đỉnh/Đáy tự động; mũi tên MUA/BÁN đánh dấu điểm cắt EMA20/50.'}
+            </p>
+          </div>
         </div>
       </div>
-      <div ref={containerRef} className="w-full" />
     </div>
   );
 }

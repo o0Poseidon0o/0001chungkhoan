@@ -1,6 +1,8 @@
 import type {
+  AIReportPayload,
   AIResponse,
   AnalysisResponse,
+  AutoPlanResponse,
   BacktestResponse,
   LocalAISettings,
   ScanResponse,
@@ -94,6 +96,7 @@ export function askAIAnalysis(params: {
   question?: string;
   demo?: boolean;
   aiSettings?: LocalAISettings | null;
+  learningContext?: string;
 }): Promise<AIResponse> {
   return fetchJson<AIResponse>('/api/ai/analyze', {
     method: 'POST',
@@ -111,7 +114,58 @@ export function askAIAnalysis(params: {
       ai_api_key: params.aiSettings?.apiKey || null,
       ai_model: params.aiSettings?.apiKey ? params.aiSettings.model : null,
       ai_base_url: params.aiSettings?.apiKey ? params.aiSettings.baseUrl : null,
+      learning_context: params.learningContext || null,
     }),
+  });
+}
+
+export function testAIConnectionApi(
+  settings: LocalAISettings
+): Promise<{ ok: boolean; provider?: string; model?: string; message: string }> {
+  return fetchJson('/api/ai/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ai_provider: settings.provider,
+      ai_api_key: settings.apiKey,
+      ai_model: settings.model,
+      ai_base_url: settings.baseUrl,
+    }),
+  });
+}
+
+export function reviewJournalWithAI(
+  journalSummary: string,
+  aiSettings?: LocalAISettings | null
+): Promise<{ ai: AIReportPayload }> {
+  return fetchJson('/api/ai/review-journal', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      journal_summary: journalSummary,
+      ai_provider: aiSettings?.apiKey ? aiSettings.provider : null,
+      ai_api_key: aiSettings?.apiKey || null,
+      ai_model: aiSettings?.apiKey ? aiSettings.model : null,
+      ai_base_url: aiSettings?.apiKey ? aiSettings.baseUrl : null,
+    }),
+  });
+}
+
+export function getAutoPaperPlans(params: {
+  category: string;
+  entry_tf: string;
+  trend_tf: string;
+  max_trades: number;
+  min_score: number;
+  require_mtf_aligned: boolean;
+  exclude_symbols: string[];
+  risk_pct: number;
+  balance: number;
+}): Promise<AutoPlanResponse> {
+  return fetchJson<AutoPlanResponse>('/api/paper/auto-plan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
   });
 }
 

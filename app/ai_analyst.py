@@ -14,6 +14,11 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, str]] = {
         "model": "gemini-2.5-flash",
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
     },
+    "claude": {
+        "label": "Anthropic Claude (Claude Sonnet 4 / 3.7)",
+        "model": "claude-sonnet-4-20250514",
+        "base_url": "https://api.anthropic.com/v1",
+    },
     "openai": {
         "label": "OpenAI (ChatGPT API)",
         "model": "gpt-4o-mini",
@@ -41,13 +46,14 @@ PROVIDER_DEFAULTS: Dict[str, Dict[str, str]] = {
     },
 }
 
-SYSTEM_PROMPT_VI = """Bạn là một Chuyên gia Phân tích Kỹ thuật & Quản trị Rủi ro tài chính (chuyên Vàng XAUUSD, Forex, Crypto, Cổ phiếu Mỹ), chuyên hướng dẫn cho NGƯỜI MỚI bằng tiếng Việt rõ ràng, khách quan, dễ hiểu.
+SYSTEM_PROMPT_VI = """Bạn là một Chuyên gia Phân tích Kỹ thuật & Quản trị Rủi ro chứng khoán & tài chính (chuyên Cổ phiếu Việt Nam, Cổ phiếu Mỹ, Chỉ số, Vàng XAUUSD, Forex, Crypto), chuyên hướng dẫn cho NGƯỜI MỚI bằng tiếng Việt rõ ràng, khách quan, dễ hiểu.
 
 Quy tắc bắt buộc:
-1. Chỉ dựa trên DỮ LIỆU THỰC TẾ được cung cấp (nến OHLC, EMA 20/50/200, RSI, MACD, ATR, Hỗ trợ/Kháng cự, điểm số đa khung, kế hoạch SL/TP). Tuyệt đối không bịa số liệu.
-2. Không cam kết lợi nhuận 100%, luôn nhấn mạnh cắt lỗ (Stop Loss) và quản trị vốn (1% rủi ro/lệnh).
+1. Chỉ dựa trên DỮ LIỆU THỰC TẾ được cung cấp (nến OHLC, EMA 20/50/200, RSI, MACD, ATR, Hỗ trợ/Kháng cự, điểm số đa khung, kế hoạch SL/TP, và lịch sử tự học từ sổ lệnh giả lập nếu có). Tuyệt đối không bịa số liệu.
+2. Không cam kết lợi nhuận 100%, luôn nhấn mạnh cắt lỗ (Stop Loss) và quản trị vốn (1–2% rủi ro/lệnh).
 3. Nếu tín hiệu đang ngược xu hướng khung lớn hoặc đi ngang (điểm từ -29 đến +29) hoặc RSI quá mua/quá bán cực đoan, phải thẳng thắn khuyên đứng ngoài hoặc chờ nhịp hồi.
-4. Trình bày gọn gàng theo cấu trúc rõ ràng, dùng gạch đầu dòng ngắn, tránh viết dài dòng hàn lâm."""
+4. Nếu có dữ liệu "Kinh nghiệm tự học từ các lệnh giả lập trước đó", hãy chủ động rút kinh nghiệm và điều chỉnh mức độ thận trọng cho phù hợp.
+5. Trình bày gọn gàng theo cấu trúc rõ ràng, dùng gạch đầu dòng ngắn, giải thích thuật ngữ dễ hiểu cho người mới."""
 
 
 class AISettingsStore:
@@ -360,6 +366,34 @@ def _call_gemini(api_key: str, model: str, base_url: str, prompt: str) -> str:
     return text
 
 
+def _call_claude(api_key: str, model: str, base_url: str, prompt: str) -> str:
+    url = f"{base_url.rstrip('/')}/messages"
+    headers = {
+        "Content-Type": "application/json",
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+    }
+    payload = {
+        "model": model,
+        "max_tokens": 1400,
+        "temperature": 0.35,
+        "system": SYSTEM_PROMPT_VI,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    resp = httpx.post(url, headers=headers, json=payload, timeout=30.0)
+    if resp.status_code != 200:
+        detail = resp.text[:260]
+        raise RuntimeError(f"Claude API lỗi HTTP {resp.status_code}: {detail}")
+    data = resp.json()
+    content = data.get("content") or []
+    text = "".join(
+        str(block.get("text", "")) for block in content if block.get("type") == "text"
+    ).strip()
+    if not text:
+        raise RuntimeError("Claude không trả về nội dung phản hồi.")
+    return text
+
+
 def _call_openai_compatible(
     api_key: str, model: str, base_url: str, prompt: str
 ) -> str:
@@ -398,13 +432,12 @@ def generate_ai_analysis(
     risk_pct: float = 1.0,
     backtest_summary: Optional[Dict[str, Any]] = None,
     override_config: Optional[Dict[str, Any]] = None,
+    learning_context: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Generate deep AI analysis for the current market snapshot.
-    Uses configured LLM (Gemini / OpenAI / Groq / DeepSeek / Ollama) when available,
+    Uses configured LLM (Gemini / Claude / OpenAI / Groq / DeepSeek / Ollama) when available,
     with seamless fallback to the built-in quantitative AI analyst if no key is configured or on network error.
-    When override_config is provided (e.g., per-user browser key on multi-user web deployments),
-    it takes precedence over the server's local settings_store.
     """
     cfg = dict(override_config) if override_config else settings_store.get_raw()
     provider = str(cfg.get("provider", "gemini")).lower()
@@ -414,7 +447,14 @@ def generate_ai_analysis(
 
     # No API key (and not local Ollama) -> immediate built-in quant AI report
     if not api_key and provider != "ollama":
-        return _builtin_quant_ai_report(analysis, question=question, balance=balance, risk_pct=risk_pct)
+        rep = _builtin_quant_ai_report(analysis, question=question, balance=balance, risk_pct=risk_pct)
+        if learning_context and learning_context.strip():
+            rep["markdown"] = (
+                rep["markdown"]
+                + "\n\n---\n### 🧠 Tự học & Hiệu chỉnh từ Sổ lệnh giả lập của bạn\n"
+                + learning_context.strip()
+            )
+        return rep
 
     context = _format_market_context(
         analysis,
@@ -422,6 +462,9 @@ def generate_ai_analysis(
         risk_pct=risk_pct,
         backtest_summary=backtest_summary,
     )
+    if learning_context and learning_context.strip():
+        context += f"\n\nKINH NGHIỆM TỰ HỌC TỪ LỊCH SỬ LỆNH GIẢ LẬP TRƯỚC ĐÓ:\n{learning_context.strip()}"
+
     if question and question.strip():
         user_prompt = (
             f"{context}\n\n"
@@ -433,15 +476,17 @@ def generate_ai_analysis(
         user_prompt = (
             f"{context}\n\n"
             "Hãy phân tích chuyên sâu mã này bằng tiếng Việt dễ hiểu cho người mới theo đúng 4 mục:\n"
-            "1. **Bức tranh thị trường & Hành động giá (Price Action):** nhận xét cấu trúc 14 cây nến gần nhất và sự đồng pha giữa 2 khung thời gian.\n"
-            "2. **Kịch bản ưu tiên (Chính):** nên Mua, Bán hay Đứng ngoài? Nêu rõ vùng vào đẹp, điểm cắt lỗ (SL), chốt lời (TP1/TP2) và khối lượng Lot phù hợp.\n"
+            "1. **Bức tranh thị trường & Ý nghĩa các đường trên biểu đồ:** giải thích rõ các đường EMA 20/50/200, Hỗ trợ/Kháng cự, RSI, MACD đang nói lên điều gì.\n"
+            "2. **Kịch bản ưu tiên (Chính):** nên Mua, Bán hay Đứng ngoài? Nêu rõ vùng vào đẹp, điểm cắt lỗ (SL), chốt lời (TP1/TP2) và quản trị vốn.\n"
             "3. **Kịch bản dự phòng:** giá phá mốc nào thì kịch bản chính bị sai?\n"
-            "4. **Lưu ý quan trọng cho người mới:** các bẫy dễ dính lúc này (mua đuổi, sát kháng cự/hỗ trợ, phiên giao dịch...)."
+            "4. **Bài học tự hiệu chỉnh & Lưu ý cho người mới:** áp dụng kinh nghiệm từ sổ lệnh trước (nếu có) và chỉ ra các bẫy dễ dính lúc này."
         )
 
     try:
         if provider == "gemini":
             md = _call_gemini(api_key=api_key, model=model, base_url=base_url, prompt=user_prompt)
+        elif provider == "claude":
+            md = _call_claude(api_key=api_key, model=model, base_url=base_url, prompt=user_prompt)
         else:
             md = _call_openai_compatible(api_key=api_key, model=model, base_url=base_url, prompt=user_prompt)
 
@@ -458,3 +503,98 @@ def generate_ai_analysis(
         fallback = _builtin_quant_ai_report(analysis, question=question, balance=balance, risk_pct=risk_pct)
         fallback["hint"] = f"⚠️ Gọi AI ({provider}/{model}) gặp lỗi: {exc}. Đã tự chuyển sang AI Định lượng Nội bộ để không gián đoạn."
         return fallback
+
+
+def test_ai_connection(override_config: Dict[str, Any]) -> Dict[str, Any]:
+    provider = str(override_config.get("provider", "gemini")).lower()
+    api_key = str(override_config.get("api_key") or "").strip()
+    model = str(override_config.get("model") or PROVIDER_DEFAULTS.get(provider, {}).get("model", ""))
+    base_url = str(override_config.get("base_url") or PROVIDER_DEFAULTS.get(provider, {}).get("base_url", ""))
+    if not api_key and provider != "ollama":
+        return {"ok": False, "message": "Chưa nhập API Key."}
+
+    ping = "Hãy trả lời đúng 1 câu tiếng Việt: Kết nối AI thành công và sẵn sàng phân tích chứng khoán."
+    try:
+        if provider == "gemini":
+            reply = _call_gemini(api_key=api_key, model=model, base_url=base_url, prompt=ping)
+        elif provider == "claude":
+            reply = _call_claude(api_key=api_key, model=model, base_url=base_url, prompt=ping)
+        else:
+            reply = _call_openai_compatible(api_key=api_key, model=model, base_url=base_url, prompt=ping)
+        return {
+            "ok": True,
+            "provider": PROVIDER_DEFAULTS.get(provider, {}).get("label", provider),
+            "model": model,
+            "message": reply[:220],
+        }
+    except Exception as exc:
+        return {"ok": False, "message": str(exc)}
+
+
+def generate_ai_journal_review(
+    journal_summary: str,
+    override_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """AI Self-Learning Post-Mortem: reviews closed virtual trades to extract adaptive decision rules."""
+    cfg = dict(override_config) if override_config else {}
+    provider = str(cfg.get("provider", "gemini")).lower()
+    api_key = str(cfg.get("api_key") or "").strip()
+    model = str(cfg.get("model") or PROVIDER_DEFAULTS.get(provider, {}).get("model", ""))
+    base_url = str(cfg.get("base_url") or PROVIDER_DEFAULTS.get(provider, {}).get("base_url", ""))
+    now_vn = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=7)).strftime("%H:%M:%S %d/%m")
+
+    if not api_key and provider != "ollama":
+        md = (
+            "### 🧠 Báo cáo Tự Học (AI Định lượng Nội bộ)\n\n"
+            f"{journal_summary}\n\n"
+            "#### Quy tắc tự hiệu chỉnh cho các lệnh tiếp theo:\n"
+            "1. **Ưu tiên tín hiệu đồng pha đa khung:** chỉ mở lệnh khi xu hướng khung lớn và khung nhỏ cùng chiều.\n"
+            "2. **Nâng bộ lọc điểm nếu Win Rate < 45%:** tăng ngưỡng điểm tối thiểu lên `≥ 45` hoặc `≥ 55` để bỏ qua vùng đi ngang.\n"
+            "3. **Giữ kỷ luật SL/TP:** tuyệt đối không đóng non lệnh lãi sớm hơn tỷ lệ `R:R 1:1.5`, và không nới rộng SL.\n"
+            "4. **Gắn API Gemini / Claude / OpenAI / Groq** để nhận phân tích sâu từng mã và gợi ý điều chỉnh chiến lược cá nhân hóa."
+        )
+        return {
+            "mode": "builtin",
+            "provider": "AI Tự Học Định lượng Nội bộ (Miễn phí)",
+            "model": "self-learning-quant-v2",
+            "generated_at_vn": now_vn,
+            "markdown": md,
+            "llm_used": False,
+            "hint": "",
+        }
+
+    prompt = (
+        "Dưới đây là thống kê thực tế các lệnh giả lập (Paper Trading) của người dùng / AI trong thời gian qua:\n\n"
+        f"{journal_summary}\n\n"
+        "Hãy đóng vai Cố vấn Tự Học AI và phân tích ngắn gọn bằng tiếng Việt theo 4 mục:\n"
+        "1. **Đánh giá độ chính xác dự báo:** Tỷ lệ thắng & R:R hiện tại có bền vững không?\n"
+        "2. **Điểm mạnh (Setup đang hiệu quả):** Chiều lệnh / nhóm mã / mức điểm nào đang cho kết quả tốt nhất?\n"
+        "3. **Điểm yếu cần khắc phục:** Sai lầm nào lặp lại nhiều nhất (ngược xu hướng, vào khi điểm thấp, RSI cực đoan...)?\n"
+        "4. **Bộ quy tắc tự hiệu chỉnh cho 10 lệnh tiếp theo:** Đưa ra đúng 3 quy tắc cụ thể, đo lường được (ví dụ: ngưỡng điểm tối thiểu, rủi ro %, điều kiện lọc xu hướng)."
+    )
+    try:
+        if provider == "gemini":
+            md = _call_gemini(api_key=api_key, model=model, base_url=base_url, prompt=prompt)
+        elif provider == "claude":
+            md = _call_claude(api_key=api_key, model=model, base_url=base_url, prompt=prompt)
+        else:
+            md = _call_openai_compatible(api_key=api_key, model=model, base_url=base_url, prompt=prompt)
+        return {
+            "mode": "llm",
+            "provider": PROVIDER_DEFAULTS.get(provider, {}).get("label", provider),
+            "model": model,
+            "generated_at_vn": now_vn,
+            "markdown": md,
+            "llm_used": True,
+            "hint": "",
+        }
+    except Exception as exc:
+        return {
+            "mode": "builtin",
+            "provider": "AI Tự Học Định lượng Nội bộ (Fallback)",
+            "model": "self-learning-quant-v2",
+            "generated_at_vn": now_vn,
+            "markdown": f"### 🧠 Tóm tắt tự học\n\n{journal_summary}",
+            "llm_used": False,
+            "hint": f"⚠️ Lỗi gọi {provider}: {exc}",
+        }

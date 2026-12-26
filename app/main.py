@@ -10,7 +10,12 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from app.ai_analyst import AISettingsStore, generate_ai_analysis
+from app.ai_analyst import (
+    AISettingsStore,
+    generate_ai_analysis,
+    generate_ai_journal_review,
+    test_ai_connection,
+)
 from app.alerts import AlertManager
 from app.analyzer import analyze_market, _build_trade_plan
 from app.backtester import run_backtest
@@ -56,6 +61,34 @@ class AIAnalyzeRequest(BaseModel):
     ai_api_key: Optional[str] = Field(default=None, max_length=256)
     ai_model: Optional[str] = Field(default=None, max_length=128)
     ai_base_url: Optional[str] = Field(default=None, max_length=256)
+    learning_context: Optional[str] = Field(default=None, max_length=2500)
+
+
+class AITestRequest(BaseModel):
+    ai_provider: str = Field(default="gemini", max_length=32)
+    ai_api_key: str = Field(default="", max_length=256)
+    ai_model: Optional[str] = Field(default=None, max_length=128)
+    ai_base_url: Optional[str] = Field(default=None, max_length=256)
+
+
+class AIJournalReviewRequest(BaseModel):
+    journal_summary: str = Field(..., min_length=10, max_length=4000)
+    ai_provider: Optional[str] = Field(default=None, max_length=32)
+    ai_api_key: Optional[str] = Field(default=None, max_length=256)
+    ai_model: Optional[str] = Field(default=None, max_length=128)
+    ai_base_url: Optional[str] = Field(default=None, max_length=256)
+
+
+class AutoPlanRequest(BaseModel):
+    category: str = Field(default="vn_stocks")
+    entry_tf: str = Field(default="H4")
+    trend_tf: str = Field(default="D1")
+    max_trades: int = Field(default=3, ge=1, le=6)
+    min_score: int = Field(default=30, ge=15, le=80)
+    require_mtf_aligned: bool = Field(default=False)
+    exclude_symbols: List[str] = Field(default_factory=list)
+    risk_pct: float = Field(default=1.5, gt=0.1, le=10.0)
+    balance: float = Field(default=10000.0, gt=0)
 
 
 class PaperOpenRequest(BaseModel):
@@ -849,6 +882,7 @@ def api_ai_analyze(req: AIAnalyzeRequest) -> Dict[str, Any]:
         balance=req.balance,
         risk_pct=req.risk_pct,
         override_config=override_cfg,
+        learning_context=req.learning_context,
     )
     return {
         "symbol": analysis["symbol"],
@@ -857,4 +891,143 @@ def api_ai_analyze(req: AIAnalyzeRequest) -> Dict[str, Any]:
         "score": analysis["score"],
         "verdict_label": analysis["verdict_label"],
         "ai": ai_result,
+    }
+
+
+@app.post("/api/ai/test")
+def api_ai_test(req: AITestRequest) -> Dict[str, Any]:
+    return test_ai_connection(
+        {
+            "provider": req.ai_provider,
+            "api_key": req.ai_api_key,
+            "model": req.ai_model or "",
+            "base_url": req.ai_base_url or "",
+        }
+    )
+
+
+@app.post("/api/ai/review-journal")
+def api_ai_review_journal(req: AIJournalReviewRequest) -> Dict[str, Any]:
+    override_cfg: Optional[Dict[str, Any]] = None
+    if req.ai_api_key or req.ai_provider:
+        override_cfg = {
+            "provider": req.ai_provider or "gemini",
+            "api_key": req.ai_api_key or "",
+            "model": req.ai_model or "",
+            "base_url": req.ai_base_url or "",
+        }
+    return {"ai": generate_ai_journal_review(req.journal_summary, override_config=override_cfg)}
+
+
+@app.post("/api/paper/auto-plan")
+def api_paper_auto_plan(req: AutoPlanRequest) -> Dict[str, Any]:
+    """Stateless AI auto-scanner for browser-persisted paper trading & self-learning loop."""
+    etf = req.entry_tf.upper()
+    ttf = req.trend_tf.upper()
+    if etf not in TIMEFRAME_MINUTES or ttf not in TIMEFRAME_MINUTES:
+        raise HTTPException(status_code=400, detail="Khung thời gian không hợp lệ.")
+
+    if req.category == "live_247":
+        candidates = [
+            s for s in public_feed.list_symbols("commodities") if s["name"] == "PAXGUSDT"
+        ] + public_feed.list_symbols("crypto")
+    elif req.category == "all_stocks":
+        candidates = public_feed.list_symbols("vn_stocks")[:6] + public_feed.list_symbols("stocks")[:6]
+    else:
+        candidates = public_feed.list_symbols(req.category)
+
+    excluded = {s.upper().strip() for s in req.exclude_symbols}
+
+    def _eval(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        sym = item["name"]
+        if sym.upper() in excluded:
+            return None
+        try:
+            bundle = public_feed.get_bundle(
+                symbol=sym,
+                entry_tf=etf,
+                trend_tf=ttf,
+                count=360,
+                force_gold_247=(sym == "PAXGUSDT"),
+            )
+            res = analyze_market(
+                entry_df=bundle["entry_df"],
+                trend_df=bundle["trend_df"],
+                tick=bundle["tick"],
+                entry_tf=etf,
+                trend_tf=ttf,
+                balance=req.balance,
+                risk_pct=req.risk_pct,
+            )
+            return {
+                "analysis": res,
+                "tick": bundle["tick"],
+                "market_closed": bundle["market_closed"],
+                "short": item.get("short", sym),
+                "category": item.get("category", req.category),
+            }
+        except Exception:
+            return None
+
+    evaluated: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(_eval, c) for c in candidates[:12]]
+        for f in as_completed(futs):
+            val = f.result()
+            if val is not None:
+                evaluated.append(val)
+
+    qualified: List[Dict[str, Any]] = []
+    for item in evaluated:
+        res = item["analysis"]
+        score_abs = abs(int(res["score"]))
+        if score_abs < req.min_score:
+            continue
+        if req.require_mtf_aligned and not res["mtf_aligned"]:
+            continue
+        plan = res["trade_plan"]
+        if not plan.get("active"):
+            continue
+        qualified.append(item)
+
+    qualified.sort(
+        key=lambda e: (
+            1 if e["market_closed"] else 0,
+            0 if e["analysis"]["mtf_aligned"] else 1,
+            -abs(int(e["analysis"]["score"])),
+        )
+    )
+
+    plans: List[Dict[str, Any]] = []
+    for item in qualified[: req.max_trades]:
+        res = item["analysis"]
+        tick = item["tick"]
+        plan = res["trade_plan"]
+        plans.append(
+            {
+                "symbol": tick["symbol"],
+                "short": item["short"],
+                "category": item["category"],
+                "direction": plan["direction"],
+                "entry": float(plan["entry"]),
+                "sl": float(plan["sl"]),
+                "tp1": float(plan["tp1"]),
+                "tp2": float(plan["tp2"]) if plan.get("tp2") else None,
+                "digits": int(tick.get("digits", 2)),
+                "score": int(res["score"]),
+                "verdict_label": str(res["verdict_label"]),
+                "mtf_aligned": bool(res["mtf_aligned"]),
+                "counter_trend": bool(res["counter_trend"]),
+                "rsi": float(res["indicators"]["rsi"]),
+                "htf_bias": str(res["htf"]["bias"]),
+                "entry_tf": etf,
+                "trend_tf": ttf,
+                "headline": res["beginner_summary"]["headline"],
+            }
+        )
+
+    return {
+        "scanned_count": len(evaluated),
+        "qualified_count": len(qualified),
+        "plans": plans,
     }

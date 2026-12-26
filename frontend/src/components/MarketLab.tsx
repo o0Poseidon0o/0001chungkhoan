@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
+  Brain,
   Briefcase,
+  CheckCircle2,
   KeyRound,
   Loader2,
   Radar,
@@ -16,13 +18,14 @@ import {
 } from 'lucide-react';
 import { askAIAnalysis, getAnalysis, getLiveTick, getSymbols, scanCategory } from '../api';
 import { CandlestickChart } from './CandlestickChart';
-import { formatPrice } from '../store/localStore';
+import { formatPrice, type OpenTradeInput } from '../store/localStore';
 import type {
   AIResponse,
   AnalysisResponse,
   LocalAISettings,
   MarketCategory,
   ScanItem,
+  SelfLearningStats,
   SymbolItem,
 } from '../types';
 
@@ -30,18 +33,9 @@ interface Props {
   symbol: string;
   onSymbolChange: (sym: string) => void;
   aiSettings: LocalAISettings;
-  onSaveAISettings: (s: LocalAISettings) => void;
-  onOpenPaperTrade: (params: {
-    symbol: string;
-    direction: 'BUY' | 'SELL';
-    entryPrice: number;
-    sl: number;
-    tp1: number;
-    riskPct: number;
-    digits: number;
-    note: string;
-    score?: number;
-  }) => void;
+  onOpenAIModal: () => void;
+  selfLearning: SelfLearningStats;
+  onOpenPaperTrade: (params: OpenTradeInput) => void;
 }
 
 const TF_PRESETS = [
@@ -52,16 +46,18 @@ const TF_PRESETS = [
 ];
 
 const QUICK_AI_QUESTIONS = [
+  'Các đường trên biểu đồ hiện tại đang nói lên điều gì?',
   'Người mới có nên mua mã này lúc này không?',
   'Giải thích vùng Hỗ trợ, Kháng cự và điểm cắt lỗ an toàn?',
-  'Xu hướng lớn và ngắn hạn có đang đồng thuận không?',
+  'Dựa vào lịch sử tự học sổ lệnh của tôi, lệnh này có rủi ro gì không?',
 ];
 
 export function MarketLab({
   symbol,
   onSymbolChange,
   aiSettings,
-  onSaveAISettings,
+  onOpenAIModal,
+  selfLearning,
   onOpenPaperTrade,
 }: Props) {
   const [categories, setCategories] = useState<MarketCategory[]>([]);
@@ -71,17 +67,22 @@ export function MarketLab({
 
   const [entryTf, setEntryTf] = useState<string>('H4');
   const [trendTf, setTrendTf] = useState<string>('D1');
-  const [balance, setBalance] = useState<number>(10000);
+  const [balance] = useState<number>(10000);
   const [riskPct, setRiskPct] = useState<number>(1.5);
   const [demoMode, setDemoMode] = useState<boolean>(false);
+
+  // Chart layer toggles
   const [showEmas, setShowEmas] = useState<boolean>(true);
   const [showLevels, setShowLevels] = useState<boolean>(true);
+  const [showTrendlines, setShowTrendlines] = useState<boolean>(true);
+  const [showMarkers, setShowMarkers] = useState<boolean>(true);
+  const [showSubCharts, setShowSubCharts] = useState<boolean>(true);
 
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
   const [data, setData] = useState<AnalysisResponse | null>(null);
 
-  // Live auto-refresh state (polls lightweight /api/tick every 5s when enabled)
+  // Live 5s auto-refresh state
   const [autoLive, setAutoLive] = useState<boolean>(true);
   const [liveBid, setLiveBid] = useState<number | null>(null);
   const [liveDirection, setLiveDirection] = useState<'up' | 'down' | 'flat'>('flat');
@@ -92,14 +93,10 @@ export function MarketLab({
   const [aiQuestion, setAiQuestion] = useState<string>('');
   const [aiRes, setAiRes] = useState<AIResponse | null>(null);
   const [aiError, setAiError] = useState<string>('');
-  const [showAiModal, setShowAiModal] = useState<boolean>(false);
-  const [draftAi, setDraftAi] = useState<LocalAISettings>(aiSettings);
 
   // Scanner state
   const [scanning, setScanning] = useState<boolean>(false);
   const [scanItems, setScanItems] = useState<ScanItem[] | null>(null);
-
-  // Paper trade toast
   const [tradeToast, setTradeToast] = useState<string>('');
 
   useEffect(() => {
@@ -108,9 +105,7 @@ export function MarketLab({
         setCategories(res.categories);
         setAllSymbols(res.symbols);
       })
-      .catch(() => {
-        // fallback handled gracefully
-      });
+      .catch(() => {});
   }, []);
 
   const loadAnalysis = async (sym = symbol, etf = entryTf, ttf = trendTf, isDemo = demoMode) => {
@@ -157,7 +152,7 @@ export function MarketLab({
         });
         setLastTickTime(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
       } catch {
-        // silent retry on next interval
+        // silent retry
       }
     };
     const timer = window.setInterval(poll, 5000);
@@ -180,6 +175,7 @@ export function MarketLab({
         question: customQ ?? (aiQuestion.trim() || undefined),
         demo: demoMode,
         aiSettings,
+        learningContext: selfLearning.promptSummary || undefined,
       });
       setAiRes(res);
     } catch (err) {
@@ -210,8 +206,12 @@ export function MarketLab({
     const plan = a.trade_plan;
 
     const usePlan = plan.active && plan.direction === dir && plan.sl && plan.tp1;
-    const sl = usePlan ? Number(plan.sl) : Number((dir === 'BUY' ? entry - atr * 1.5 : entry + atr * 1.5).toFixed(digits));
-    const tp1 = usePlan ? Number(plan.tp1) : Number((dir === 'BUY' ? entry + atr * 2.25 : entry - atr * 2.25).toFixed(digits));
+    const sl = usePlan
+      ? Number(plan.sl)
+      : Number((dir === 'BUY' ? entry - atr * 1.5 : entry + atr * 1.5).toFixed(digits));
+    const tp1 = usePlan
+      ? Number(plan.tp1)
+      : Number((dir === 'BUY' ? entry + atr * 2.25 : entry - atr * 2.25).toFixed(digits));
 
     onOpenPaperTrade({
       symbol: a.symbol,
@@ -223,9 +223,14 @@ export function MarketLab({
       digits,
       note: `${a.verdict_label} (${a.score >= 0 ? '+' : ''}${a.score}đ) • ${a.beginner_summary.headline}`,
       score: a.score,
+      source: 'USER',
+      mtfAligned: a.mtf_aligned,
+      counterTrend: a.counter_trend,
+      rsiAtEntry: a.indicators.rsi,
+      htfBias: a.htf.bias,
     });
-    setTradeToast(`Đã mở lệnh giả lập ${dir} ${a.symbol} với SL/TP tự động!`);
-    setTimeout(() => setTradeToast(''), 4000);
+    setTradeToast(`Đã mở lệnh giả lập ${dir} ${a.symbol} với SL/TP tự động (đã ghi nhật ký tự học)!`);
+    setTimeout(() => setTradeToast(''), 4500);
   };
 
   const filteredSymbols = allSymbols.filter((s) => s.category === activeCategory);
@@ -238,6 +243,11 @@ export function MarketLab({
       return 'bg-rose-500/15 text-rose-300 border-rose-500/40';
     return 'bg-amber-500/15 text-amber-300 border-amber-500/40';
   };
+
+  const passesSelfLearning =
+    analysis &&
+    Math.abs(analysis.score) >= selfLearning.recommendedMinScore &&
+    (!selfLearning.recommendRequireMtfAligned || analysis.mtf_aligned);
 
   return (
     <div className="space-y-5">
@@ -277,8 +287,8 @@ export function MarketLab({
               <input
                 value={customSearch}
                 onChange={(e) => setCustomSearch(e.target.value)}
-                placeholder="Tìm mã (vd: FPT.VN, AMD...)"
-                className="w-48 rounded-lg border border-slate-700 bg-slate-950 py-1.5 pl-8 pr-2.5 text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                placeholder="Tìm mã (vd: FPT.VN, AMD, BTCUSD)"
+                className="w-52 rounded-lg border border-slate-700 bg-slate-950 py-1.5 pl-8 pr-2.5 text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
               />
             </div>
             <button
@@ -311,7 +321,7 @@ export function MarketLab({
 
         {/* Controls row */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 pt-3">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
             <select
               value={`${entryTf}|${trendTf}`}
               onChange={(e) => {
@@ -328,7 +338,7 @@ export function MarketLab({
               ))}
             </select>
 
-            <label className="flex items-center gap-1.5 text-xs text-slate-400">
+            <label className="flex items-center gap-1 text-slate-400">
               <span>Rủi ro %:</span>
               <input
                 type="number"
@@ -337,66 +347,60 @@ export function MarketLab({
                 step="0.5"
                 value={riskPct}
                 onChange={(e) => setRiskPct(Number(e.target.value) || 1)}
-                className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
+                className="w-14 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
               />
             </label>
 
-            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={showEmas}
-                onChange={(e) => setShowEmas(e.target.checked)}
-                className="accent-emerald-500"
-              />
-              EMA 20/50/200
+            <label className="flex cursor-pointer items-center gap-1 text-slate-300">
+              <input type="checkbox" checked={showEmas} onChange={(e) => setShowEmas(e.target.checked)} className="accent-emerald-500" />
+              EMA
             </label>
-
-            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={showLevels}
-                onChange={(e) => setShowLevels(e.target.checked)}
-                className="accent-emerald-500"
-              />
-              Hỗ trợ / Kháng cự / SL-TP
+            <label className="flex cursor-pointer items-center gap-1 text-slate-300">
+              <input type="checkbox" checked={showLevels} onChange={(e) => setShowLevels(e.target.checked)} className="accent-emerald-500" />
+              Sàn/Trần/SL-TP
             </label>
-
-            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-amber-300">
-              <input
-                type="checkbox"
-                checked={demoMode}
-                onChange={(e) => setDemoMode(e.target.checked)}
-                className="accent-amber-500"
-              />
-              Chế độ Demo mô phỏng
+            <label className="flex cursor-pointer items-center gap-1 text-slate-300">
+              <input type="checkbox" checked={showTrendlines} onChange={(e) => setShowTrendlines(e.target.checked)} className="accent-emerald-500" />
+              Trendline
+            </label>
+            <label className="flex cursor-pointer items-center gap-1 text-slate-300">
+              <input type="checkbox" checked={showMarkers} onChange={(e) => setShowMarkers(e.target.checked)} className="accent-emerald-500" />
+              Đỉnh/Đáy &amp; MUA/BÁN
+            </label>
+            <label className="flex cursor-pointer items-center gap-1 text-slate-300">
+              <input type="checkbox" checked={showSubCharts} onChange={(e) => setShowSubCharts(e.target.checked)} className="accent-emerald-500" />
+              RSI &amp; MACD
+            </label>
+            <label className="flex cursor-pointer items-center gap-1 text-amber-300">
+              <input type="checkbox" checked={demoMode} onChange={(e) => setDemoMode(e.target.checked)} className="accent-amber-500" />
+              Demo
             </label>
           </div>
 
           <div className="flex items-center gap-2">
             <button
               onClick={() => setAutoLive((v) => !v)}
-              title="Bật/tắt tự động cập nhật giá live mỗi 5 giây"
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
                 autoLive
                   ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                  : 'border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200'
+                  : 'border-slate-700 bg-slate-900 text-slate-400'
               }`}
             >
               <Radio className={`h-3.5 w-3.5 ${autoLive ? 'animate-pulse text-emerald-400' : ''}`} />
-              {autoLive ? 'Live 5s: BẬT' : 'Live 5s: TẮT'}
+              {autoLive ? 'Live 5s' : 'Live: Tắt'}
             </button>
             <button
               onClick={handleScanGroup}
               disabled={scanning}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
             >
               {scanning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Radar className="h-3.5 w-3.5" />}
-              Quét tín hiệu cả nhóm
+              Quét nhóm
             </button>
             <button
               onClick={() => loadAnalysis()}
               disabled={loading}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               Làm mới
@@ -410,12 +414,9 @@ export function MarketLab({
         <div className="rounded-2xl border border-sky-500/30 bg-slate-900/90 p-4">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-sky-300">
-              📡 Kết quả quét nhanh nhóm ({scanItems.length} mã) — Nhấn vào mã để xem chi tiết
+              📡 Kết quả quét nhanh nhóm ({scanItems.length} mã) — Nhấn vào mã để xem biểu đồ
             </h3>
-            <button
-              onClick={() => setScanItems(null)}
-              className="text-xs text-slate-400 hover:text-white"
-            >
+            <button onClick={() => setScanItems(null)} className="text-xs text-slate-400 hover:text-white">
               Đóng
             </button>
           </div>
@@ -483,50 +484,88 @@ export function MarketLab({
         <div className="flex h-64 items-center justify-center rounded-2xl border border-slate-800 bg-slate-900/60">
           <div className="flex items-center gap-2 text-sm text-slate-300">
             <Loader2 className="h-5 w-5 animate-spin text-emerald-400" />
-            Đang tải dữ liệu thị trường & tính chỉ báo cho {symbol}...
+            Đang tải dữ liệu thị trường &amp; tính chỉ báo cho {symbol}...
           </div>
         </div>
       )}
 
       {analysis && (
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          {/* Left Column: Chart + Beginner Explanation */}
+          {/* Left Column: Chart + Line Decoder + Breakdown + Beginner Explanation */}
           <div className="space-y-5 lg:col-span-8">
             <CandlestickChart
               analysis={analysis}
               showEmas={showEmas}
               showLevels={showLevels}
+              showTrendlines={showTrendlines}
+              showMarkers={showMarkers}
+              showSubCharts={showSubCharts}
             />
 
-            {/* Beginner Summary Card */}
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5">
+            {/* Beginner Summary + 4-Pillar Score Breakdown */}
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Sparkles className="h-5 w-5 text-emerald-400" />
                   <h3 className="text-base font-bold text-white">
-                    Giải thích dễ hiểu cho người mới
+                    Phân tích đa khung &amp; Giải thích dễ hiểu
                   </h3>
                 </div>
-                <span
-                  className={`rounded-full border px-3 py-1 text-xs font-bold ${verdictBadgeClass(
-                    analysis.verdict
-                  )}`}
-                >
-                  {analysis.verdict_label} ({analysis.score >= 0 ? '+' : ''}
-                  {analysis.score} / 100 điểm)
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-full bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300">
+                    {analysis.session.label}
+                  </span>
+                  <span
+                    className={`rounded-full border px-3 py-1 text-xs font-bold ${verdictBadgeClass(
+                      analysis.verdict
+                    )}`}
+                  >
+                    {analysis.verdict_label} ({analysis.score >= 0 ? '+' : ''}
+                    {analysis.score} / 100đ)
+                  </span>
+                </div>
               </div>
 
-              <p className="mt-3 rounded-xl bg-slate-950/70 p-3.5 text-sm font-medium text-slate-100">
+              <p className="rounded-xl bg-slate-950/70 p-3.5 text-sm font-medium text-slate-100">
                 {analysis.beginner_summary.headline}
               </p>
 
-              <div className="mt-3 space-y-2">
+              {/* 4-Pillar Breakdown Bars */}
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {Object.entries(analysis.breakdown).map(([key, item]) => {
+                  const pct = Math.min(100, Math.round((Math.abs(item.score) / item.max) * 100));
+                  const positive = item.score >= 0;
+                  return (
+                    <div key={key} className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-300">{item.label}</span>
+                        <span
+                          className={`font-mono font-bold ${
+                            item.score > 0
+                              ? 'text-emerald-400'
+                              : item.score < 0
+                                ? 'text-rose-400'
+                                : 'text-slate-400'
+                          }`}
+                        >
+                          {item.score > 0 ? `+${item.score}` : item.score} / ±{item.max}
+                        </span>
+                      </div>
+                      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          className={`h-full rounded-full ${positive ? 'bg-emerald-500' : 'bg-rose-500'}`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Plain-Vietnamese Steps */}
+              <div className="space-y-2">
                 {analysis.beginner_summary.steps.map((step, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-start gap-2.5 text-sm leading-relaxed text-slate-300"
-                  >
+                  <div key={idx} className="flex items-start gap-2.5 text-sm leading-relaxed text-slate-300">
                     <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-800 text-[11px] font-bold text-emerald-400">
                       {idx + 1}
                     </span>
@@ -535,14 +574,40 @@ export function MarketLab({
                 ))}
               </div>
 
+              {/* Detected Candle Patterns & Detailed Technical Reasons */}
+              {analysis.reasons.length > 0 && (
+                <div className="border-t border-slate-800 pt-4">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    Chi tiết tín hiệu &amp; Mô hình nến phát hiện ({analysis.reasons.length})
+                  </h4>
+                  <div className="mt-2.5 flex flex-wrap gap-1.5">
+                    {analysis.reasons.map((r, i) => {
+                      const text = typeof r === 'string' ? r : r.text;
+                      const type = typeof r === 'string' ? 'neutral' : r.type || 'neutral';
+                      const cls =
+                        type === 'bullish'
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                          : type === 'bearish'
+                            ? 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                            : type === 'warning'
+                              ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                              : 'border-slate-700 bg-slate-950 text-slate-300';
+                      return (
+                        <span key={i} className={`rounded-lg border px-2.5 py-1 text-[11px] ${cls}`}>
+                          {text}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Technical Indicators Strip */}
-              <div className="mt-4 grid grid-cols-2 gap-2.5 border-t border-slate-800 pt-4 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-2.5 border-t border-slate-800 pt-4 sm:grid-cols-4">
                 <div className="rounded-xl bg-slate-950/70 p-3">
                   <div className="flex items-center justify-between text-[11px] text-slate-400">
                     <span>Giá hiện tại</span>
-                    {lastTickTime && (
-                      <span className="text-[10px] text-emerald-400">{lastTickTime}</span>
-                    )}
+                    {lastTickTime && <span className="text-[10px] text-emerald-400">{lastTickTime}</span>}
                   </div>
                   <div
                     className={`mt-0.5 font-mono text-sm font-bold ${
@@ -575,9 +640,7 @@ export function MarketLab({
                 </div>
                 <div className="rounded-xl bg-slate-950/70 p-3">
                   <div className="text-[11px] text-slate-400">Xu hướng {analysis.trend_tf}</div>
-                  <div className="mt-0.5 text-sm font-bold text-slate-100">
-                    {analysis.htf.bias_label}
-                  </div>
+                  <div className="mt-0.5 text-sm font-bold text-slate-100">{analysis.htf.bias_label}</div>
                 </div>
                 <div className="rounded-xl bg-slate-950/70 p-3">
                   <div className="text-[11px] text-slate-400">Biên độ ATR (14)</div>
@@ -589,17 +652,46 @@ export function MarketLab({
             </div>
           </div>
 
-          {/* Right Column: Trade Plan + Paper Trade + AI Tutor */}
+          {/* Right Column: Trade Plan + Self-Learning Gate + AI Tutor */}
           <div className="space-y-5 lg:col-span-4">
             {/* Risk-Managed Plan & Quick Paper Trade */}
             <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5">
               <div className="flex items-center justify-between">
                 <h3 className="flex items-center gap-2 text-sm font-bold text-white">
                   <Briefcase className="h-4 w-4 text-sky-400" />
-                  Kế hoạch mẫu & Thực hành Tiền Ảo
+                  Kế hoạch mẫu &amp; Thực hành Tiền Ảo
                 </h3>
                 <span className="text-[11px] text-slate-400">Rủi ro {riskPct}%</span>
               </div>
+
+              {/* Self-Learning Filter Status */}
+              {selfLearning.closedCount > 0 && (
+                <div
+                  className={`mt-3 flex items-start gap-2 rounded-xl border p-2.5 text-[11px] ${
+                    passesSelfLearning
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                      : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                  }`}
+                >
+                  <Brain className="mt-0.5 h-4 w-4 shrink-0" />
+                  <div>
+                    <strong>Bộ lọc AI Tự Học ({selfLearning.closedCount} lệnh): </strong>
+                    {passesSelfLearning ? (
+                      <span>
+                        <CheckCircle2 className="inline h-3 w-3 text-emerald-400" /> Đạt chuẩn tự học
+                        (≥{selfLearning.recommendedMinScore}đ
+                        {selfLearning.recommendRequireMtfAligned ? ', đồng pha 2 khung' : ''}).
+                      </span>
+                    ) : (
+                      <span>
+                        Chưa đạt ngưỡng tự học (cần ≥{selfLearning.recommendedMinScore}đ
+                        {selfLearning.recommendRequireMtfAligned ? ' và đồng pha khung lớn' : ''}). Nên
+                        thận trọng!
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {analysis.trade_plan.active ? (
                 <div className="mt-3 space-y-2 text-xs">
@@ -607,9 +699,7 @@ export function MarketLab({
                     <span className="text-slate-400">Hướng ưu tiên</span>
                     <span
                       className={`font-bold ${
-                        analysis.trade_plan.direction === 'BUY'
-                          ? 'text-emerald-400'
-                          : 'text-rose-400'
+                        analysis.trade_plan.direction === 'BUY' ? 'text-emerald-400' : 'text-rose-400'
                       }`}
                     >
                       {analysis.trade_plan.direction === 'BUY' ? 'MUA (BUY)' : 'BÁN (SELL)'}
@@ -633,12 +723,19 @@ export function MarketLab({
                       {formatPrice(analysis.trade_plan.tp1, analysis.tick.digits)}
                     </span>
                   </div>
+                  {analysis.trade_plan.tp2 && (
+                    <div className="flex justify-between rounded-lg bg-slate-950 p-2.5">
+                      <span className="text-emerald-300">Chốt lời TP2 (1:{analysis.trade_plan.rr2 ?? 2.5})</span>
+                      <span className="font-mono font-semibold text-emerald-200">
+                        {formatPrice(analysis.trade_plan.tp2, analysis.tick.digits)}
+                      </span>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <p className="mt-3 rounded-xl border border-amber-500/20 bg-amber-500/10 p-3 text-xs text-amber-200">
-                  Hiện tại điểm tín hiệu đang ở vùng trung tính ({analysis.score}đ). Theo kỷ luật
-                  đầu tư hợp lý, người mới nên <strong>đứng ngoài quan sát</strong>. Nếu muốn thử
-                  nghiệm giả lập, bạn vẫn có thể bấm nút bên dưới.
+                  Hiện tại điểm tín hiệu đang ở vùng trung tính ({analysis.score}đ). Theo kỷ luật đầu
+                  tư hợp lý, người mới nên <strong>đứng ngoài quan sát</strong>.
                 </p>
               )}
 
@@ -658,10 +755,6 @@ export function MarketLab({
                   Giả lập BÁN
                 </button>
               </div>
-              <p className="mt-2 text-[11px] text-slate-400">
-                Lệnh giả lập tự động đặt SL & TP1, lưu trong tab <strong>Giả Lập Tiền Ảo</strong> trên
-                trình duyệt của bạn.
-              </p>
             </div>
 
             {/* AI Tutor Panel */}
@@ -669,23 +762,21 @@ export function MarketLab({
               <div className="flex items-center justify-between gap-2">
                 <h3 className="flex items-center gap-2 text-sm font-bold text-white">
                   <Bot className="h-4 w-4 text-emerald-400" />
-                  Trợ Lý AI Giải Thích
+                  Trợ Lý AI Phân Tích &amp; Tư Vấn
                 </h3>
                 <button
-                  onClick={() => {
-                    setDraftAi(aiSettings);
-                    setShowAiModal(true);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                  onClick={onOpenAIModal}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20"
                 >
                   <KeyRound className="h-3 w-3" />
-                  {aiSettings.apiKey ? 'Đã gắn API Key' : 'Gắn API Key (Tùy chọn)'}
+                  {aiSettings.apiKey ? `${aiSettings.provider.toUpperCase()} Key` : 'Gắn Gemini / Claude'}
                 </button>
               </div>
 
               <p className="mt-1.5 text-xs text-slate-400">
-                Miễn phí 100% với AI định lượng nội bộ, hoặc gắn Google Gemini / OpenAI / Groq API
-                key cá nhân (chỉ lưu trên trình duyệt của bạn).
+                Hỗ trợ <strong>Google Gemini, Claude, ChatGPT (OpenAI), Groq, DeepSeek</strong> hoặc
+                chạy miễn phí 100% với AI Định lượng Nội bộ. Tự động đọc kèm kinh nghiệm tự học từ
+                Sổ lệnh giả lập!
               </p>
 
               <div className="mt-3 flex flex-wrap gap-1.5">
@@ -713,7 +804,7 @@ export function MarketLab({
                 <input
                   value={aiQuestion}
                   onChange={(e) => setAiQuestion(e.target.value)}
-                  placeholder={`Hỏi AI về ${symbol}...`}
+                  placeholder={`Hỏi AI về ${symbol} hoặc để trống để phân tích sâu...`}
                   className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
                 />
                 <button
@@ -722,14 +813,14 @@ export function MarketLab({
                   className="inline-flex items-center gap-1 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
                 >
                   {aiLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-                  Hỏi
+                  Phân tích
                 </button>
               </form>
 
               {aiError && <p className="mt-2 text-xs text-rose-400">{aiError}</p>}
 
               {aiRes && (
-                <div className="mt-4 max-h-96 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/90 p-3.5 text-xs leading-relaxed text-slate-200">
+                <div className="mt-4 max-h-[420px] overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/90 p-3.5 text-xs leading-relaxed text-slate-200">
                   <div className="mb-2 flex items-center justify-between border-b border-slate-800 pb-2 text-[11px] text-slate-400">
                     <span>{aiRes.ai.provider}</span>
                     <span>{aiRes.ai.generated_at_vn}</span>
@@ -742,84 +833,6 @@ export function MarketLab({
                   <div className="whitespace-pre-wrap font-sans">{aiRes.ai.markdown}</div>
                 </div>
               )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Optional Browser-Only AI Key Modal */}
-      {showAiModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
-            <h3 className="text-base font-bold text-white">Cấu hình AI cá nhân (Lưu tại trình duyệt)</h3>
-            <p className="mt-1 text-xs text-slate-400">
-              API Key chỉ lưu trong <code className="text-emerald-300">localStorage</code> trên máy
-              của bạn, không lưu lên máy chủ. Để trống nếu muốn dùng AI định lượng miễn phí có sẵn.
-            </p>
-
-            <div className="mt-4 space-y-3">
-              <label className="block text-xs text-slate-300">
-                Nhà cung cấp AI
-                <select
-                  value={draftAi.provider}
-                  onChange={(e) => {
-                    const p = e.target.value as LocalAISettings['provider'];
-                    const defaults: Record<LocalAISettings['provider'], { model: string; baseUrl: string }> = {
-                      gemini: { model: 'gemini-2.5-flash', baseUrl: 'https://generativelanguage.googleapis.com/v1beta' },
-                      openai: { model: 'gpt-4o-mini', baseUrl: 'https://api.openai.com/v1' },
-                      groq: { model: 'llama-3.3-70b-versatile', baseUrl: 'https://api.groq.com/openai/v1' },
-                      deepseek: { model: 'deepseek-chat', baseUrl: 'https://api.deepseek.com/v1' },
-                      custom: { model: 'openai/gpt-4o-mini', baseUrl: 'https://openrouter.ai/api/v1' },
-                    };
-                    setDraftAi({ ...draftAi, provider: p, ...defaults[p] });
-                  }}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-                >
-                  <option value="gemini">Google Gemini (Miễn phí tại aistudio.google.com)</option>
-                  <option value="groq">Groq (Siêu nhanh, có gói miễn phí)</option>
-                  <option value="openai">OpenAI (GPT-4o-mini)</option>
-                  <option value="deepseek">DeepSeek</option>
-                  <option value="custom">OpenRouter / OpenAI-Compatible</option>
-                </select>
-              </label>
-
-              <label className="block text-xs text-slate-300">
-                API Key
-                <input
-                  type="password"
-                  value={draftAi.apiKey}
-                  onChange={(e) => setDraftAi({ ...draftAi, apiKey: e.target.value })}
-                  placeholder="Dán API Key của bạn (hoặc để trống)..."
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-                />
-              </label>
-
-              <label className="block text-xs text-slate-300">
-                Model
-                <input
-                  value={draftAi.model}
-                  onChange={(e) => setDraftAi({ ...draftAi, model: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-                />
-              </label>
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                onClick={() => setShowAiModal(false)}
-                className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs text-slate-300 hover:bg-slate-800"
-              >
-                Hủy
-              </button>
-              <button
-                onClick={() => {
-                  onSaveAISettings(draftAi);
-                  setShowAiModal(false);
-                }}
-                className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400"
-              >
-                Lưu cấu hình
-              </button>
             </div>
           </div>
         </div>

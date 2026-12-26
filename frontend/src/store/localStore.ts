@@ -1,4 +1,10 @@
-import type { LocalAISettings, LocalPaperPortfolio, LocalPaperTrade, TickData } from '../types';
+import type {
+  LocalAISettings,
+  LocalPaperPortfolio,
+  LocalPaperTrade,
+  SelfLearningStats,
+  TickData,
+} from '../types';
 
 const PAPER_KEY = 'stocksense_paper_portfolio_v1';
 const LESSON_KEY = 'stocksense_completed_lessons_v1';
@@ -42,29 +48,35 @@ export function resetPortfolio(initialBalance = 10000): LocalPaperPortfolio {
   return next;
 }
 
+export interface OpenTradeInput {
+  symbol: string;
+  direction: 'BUY' | 'SELL';
+  entryPrice: number;
+  sl: number;
+  tp1: number;
+  riskPct: number;
+  digits: number;
+  note: string;
+  score?: number;
+  source?: 'USER' | 'AI_AUTO';
+  mtfAligned?: boolean;
+  counterTrend?: boolean;
+  rsiAtEntry?: number;
+  htfBias?: string;
+}
+
 export function openPaperTrade(
   portfolio: LocalPaperPortfolio,
-  params: {
-    symbol: string;
-    direction: 'BUY' | 'SELL';
-    entryPrice: number;
-    sl: number;
-    tp1: number;
-    riskPct: number;
-    digits: number;
-    note: string;
-    score?: number;
-  }
+  params: OpenTradeInput
 ): LocalPaperPortfolio {
   const equity = computePortfolioStats(portfolio).equity;
   const riskUsd = Math.max(10, (equity * params.riskPct) / 100);
   const stopDist = Math.abs(params.entryPrice - params.sl);
   const safeDist = stopDist > 0 ? stopDist : Math.max(params.entryPrice * 0.01, 0.01);
-  // Position quantity sized so hitting SL loses ~riskUsd
   const qty = Number((riskUsd / safeDist).toFixed(4));
 
   const trade: LocalPaperTrade = {
-    id: `PT-${Date.now().toString(36).toUpperCase().slice(-6)}`,
+    id: `PT-${Date.now().toString(36).toUpperCase().slice(-5)}${Math.floor(Math.random() * 90 + 10)}`,
     symbol: params.symbol,
     direction: params.direction,
     entryPrice: params.entryPrice,
@@ -80,6 +92,11 @@ export function openPaperTrade(
     openedAt: new Date().toLocaleString('vi-VN', { hour12: false }),
     note: params.note,
     score: params.score,
+    source: params.source ?? 'USER',
+    mtfAligned: params.mtfAligned,
+    counterTrend: params.counterTrend,
+    rsiAtEntry: params.rsiAtEntry,
+    htfBias: params.htfBias,
   };
 
   const next: LocalPaperPortfolio = {
@@ -199,6 +216,156 @@ export function computePortfolioStats(portfolio: LocalPaperPortfolio) {
     closedCount: closedTrades.length,
     wins,
     winRate,
+  };
+}
+
+function calcWr(trades: LocalPaperTrade[]): number | null {
+  if (!trades.length) return null;
+  const wins = trades.filter((t) => t.pnlUsd > 0).length;
+  return Number(((wins / trades.length) * 100).toFixed(1));
+}
+
+/**
+ * AI Self-Learning Engine:
+ * Analyzes closed virtual trades to discover which setups actually won vs lost,
+ * adapts signal thresholds & MTF filters automatically, and produces a live learning context
+ * fed directly into Gemini / Claude / OpenAI / Built-in AI decisions.
+ */
+export function computeSelfLearningStats(portfolio: LocalPaperPortfolio): SelfLearningStats {
+  const closed = portfolio.trades.filter((t) => t.status !== 'OPEN');
+  const wins = closed.filter((t) => t.pnlUsd > 0);
+  const losses = closed.filter((t) => t.pnlUsd <= 0);
+  const grossWin = wins.reduce((s, t) => s + t.pnlUsd, 0);
+  const grossLoss = Math.abs(losses.reduce((s, t) => s + t.pnlUsd, 0));
+  const winRate = closed.length ? Number(((wins.length / closed.length) * 100).toFixed(1)) : 0;
+  const profitFactor =
+    grossLoss > 0 ? Number((grossWin / grossLoss).toFixed(2)) : grossWin > 0 ? 9.99 : 0;
+
+  const buys = closed.filter((t) => t.direction === 'BUY');
+  const sells = closed.filter((t) => t.direction === 'SELL');
+  const aligned = closed.filter((t) => t.mtfAligned === true);
+  const counter = closed.filter((t) => t.counterTrend === true || t.mtfAligned === false);
+  const highScore = closed.filter((t) => Math.abs(t.score ?? 0) >= 50);
+  const midScore = closed.filter((t) => {
+    const sc = Math.abs(t.score ?? 0);
+    return sc >= 30 && sc < 50;
+  });
+
+  const buyWinRate = calcWr(buys);
+  const sellWinRate = calcWr(sells);
+  const alignedWinRate = calcWr(aligned);
+  const counterWinRate = calcWr(counter);
+  const highScoreWinRate = calcWr(highScore);
+  const midScoreWinRate = calcWr(midScore);
+
+  let recommendedMinScore = 35;
+  let recommendRequireMtfAligned = false;
+  let recommendedRiskPct = 1.5;
+  const lessons: string[] = [];
+
+  if (closed.length === 0) {
+    lessons.push(
+      'Chưa có lệnh giả lập nào đóng để tự học. Hãy bấm "AI Tự Quét & Mở Lệnh" hoặc tự vào vài lệnh mẫu rồi theo dõi kết quả ĐÚNG/SAI!'
+    );
+  } else {
+    if (winRate < 42 && closed.length >= 3) {
+      recommendedMinScore = 50;
+      recommendedRiskPct = 1.0;
+      lessons.push(
+        `Tỷ lệ thắng hiện tại (${winRate}%) còn thấp → AI tự động nâng ngưỡng lọc điểm lên ≥ 50 và hạ rủi ro về 1%/lệnh để lọc bớt nhiễu.`
+      );
+    } else if (winRate >= 58 && profitFactor >= 1.4 && closed.length >= 4) {
+      recommendedMinScore = 35;
+      recommendedRiskPct = 1.5;
+      lessons.push(
+        `Chiến lược đang hiệu quả tốt (Win Rate ${winRate}%, Profit Factor ${profitFactor}) → Giữ nguyên kỷ luật SL/TP hiện tại.`
+      );
+    } else {
+      recommendedMinScore = 40;
+      lessons.push(
+        `Đã học từ ${closed.length} lệnh đã đóng (Win Rate ${winRate}%, PF ${profitFactor}) → Ưu tiên các thiết lập có điểm ≥ 40 và R:R ≥ 1.5.`
+      );
+    }
+
+    if (
+      alignedWinRate !== null &&
+      counterWinRate !== null &&
+      alignedWinRate > counterWinRate + 10
+    ) {
+      recommendRequireMtfAligned = true;
+      lessons.push(
+        `Thuận xu hướng lớn thắng ${alignedWinRate}% (${aligned.length} lệnh) vượt trội ngược xu hướng ${counterWinRate}% (${counter.length} lệnh) → AI tự bật bộ lọc Bắt buộc đồng pha 2 khung.`
+      );
+    } else if (counterWinRate !== null && counterWinRate < 40 && counter.length >= 2) {
+      recommendRequireMtfAligned = true;
+      lessons.push(
+        `Các lệnh ngược/lệch xu hướng lớn chỉ thắng ${counterWinRate}% → AI tự loại bỏ các tín hiệu ngược pha khung lớn.`
+      );
+    }
+
+    if (
+      highScoreWinRate !== null &&
+      midScoreWinRate !== null &&
+      highScoreWinRate > midScoreWinRate + 10
+    ) {
+      recommendedMinScore = Math.max(recommendedMinScore, 50);
+      lessons.push(
+        `Tín hiệu mạnh (≥50đ) thắng ${highScoreWinRate}% cao hơn vùng trung bình 30–49đ (${midScoreWinRate}%) → Nên kiên nhẫn chờ tín hiệu mạnh.`
+      );
+    }
+
+    if (buyWinRate !== null && sellWinRate !== null && Math.abs(buyWinRate - sellWinRate) >= 20) {
+      const better = buyWinRate > sellWinRate ? 'MUA (BUY)' : 'BÁN (SELL)';
+      lessons.push(
+        `Chiều ${better} đang cho tỷ lệ thắng cao hơn rõ rệt (BUY ${buyWinRate}% vs SELL ${sellWinRate}%).`
+      );
+    }
+  }
+
+  const recentLines = closed
+    .slice(0, 8)
+    .map(
+      (t) =>
+        `- ${t.symbol} ${t.direction} (${t.source === 'AI_AUTO' ? 'AI' : 'User'}, điểm ${t.score ?? '?'}, ${t.mtfAligned ? 'đồng pha' : 'lệch pha'}): ${t.status} (${t.pnlUsd >= 0 ? '+' : ''}$${t.pnlUsd.toFixed(2)})`
+    )
+    .join('\n');
+
+  const promptSummary =
+    closed.length === 0
+      ? ''
+      : [
+          `Tổng lệnh đã đóng: ${closed.length} | Win Rate: ${winRate}% | Profit Factor: ${profitFactor}`,
+          `Chiều MUA: ${buyWinRate !== null ? `${buyWinRate}% (${buys.length} lệnh)` : 'chưa có'} | Chiều BÁN: ${sellWinRate !== null ? `${sellWinRate}% (${sells.length} lệnh)` : 'chưa có'}`,
+          `Thuận xu hướng lớn: ${alignedWinRate !== null ? `${alignedWinRate}% (${aligned.length} lệnh)` : 'chưa có'} | Lệch/ngược xu hướng: ${counterWinRate !== null ? `${counterWinRate}% (${counter.length} lệnh)` : 'chưa có'}`,
+          `Bộ lọc AI tự điều chỉnh: ngưỡng điểm tối thiểu ≥ ${recommendedMinScore}, bắt buộc đồng pha = ${recommendRequireMtfAligned ? 'CÓ' : 'KHÔNG'}, rủi ro khuyến nghị = ${recommendedRiskPct}%.`,
+          'Bài học rút ra:',
+          ...lessons.map((l) => `- ${l}`),
+          recentLines ? `8 lệnh gần nhất:\n${recentLines}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+  return {
+    closedCount: closed.length,
+    winRate,
+    profitFactor,
+    buyWinRate,
+    buyCount: buys.length,
+    sellWinRate,
+    sellCount: sells.length,
+    alignedWinRate,
+    alignedCount: aligned.length,
+    counterWinRate,
+    counterCount: counter.length,
+    highScoreWinRate,
+    highScoreCount: highScore.length,
+    midScoreWinRate,
+    midScoreCount: midScore.length,
+    recommendedMinScore,
+    recommendRequireMtfAligned,
+    recommendedRiskPct,
+    lessons,
+    promptSummary,
   };
 }
 

@@ -747,6 +747,21 @@ def _infer_digits_from_price(price: float, default_digits: int) -> int:
     return default_digits
 
 
+BINANCE_BASES = (
+    "https://data-api.binance.vision",
+    "https://api.binance.com",
+)
+
+
+def _binance_to_yahoo_symbol(binance_symbol: str) -> str:
+    s = binance_symbol.upper().strip()
+    if s.endswith("USDT"):
+        return f"{s[:-4]}-USD"
+    if s.endswith("USD"):
+        return f"{s[:-3]}-USD"
+    return f"{s}-USD"
+
+
 class PublicMarketFeed:
     """
     Zero-login live market data client using free public endpoints:
@@ -789,12 +804,51 @@ class PublicMarketFeed:
         if cached is not None:
             return dict(cached)
 
-        resp = self._http.get(
-            "https://api.binance.com/api/v3/ticker/bookTicker",
-            params={"symbol": binance_symbol},
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        data = None
+        last_exc: Optional[Exception] = None
+        for base in BINANCE_BASES:
+            try:
+                resp = self._http.get(
+                    f"{base}/api/v3/ticker/bookTicker",
+                    params={"symbol": binance_symbol},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                break
+            except Exception as exc:
+                last_exc = exc
+
+        if data is None:
+            # Fallback to Yahoo Finance crypto pair (never geo-blocked on US servers)
+            yf_sym = _binance_to_yahoo_symbol(binance_symbol)
+            df = self._fetch_yahoo_candles(yf_sym, "M15", count=10)
+            raw_bid = float(df["close"].iloc[-1])
+            digits = _infer_digits_from_price(raw_bid, int(spec["digits"]))
+            point = 10 ** (-digits)
+            bid = round(raw_bid, digits)
+            ask = round(raw_bid + point * 2, digits)
+            tick = {
+                "symbol": spec["name"],
+                "bid": bid,
+                "ask": ask,
+                "spread_points": 2,
+                "spread_price": round(ask - bid, digits),
+                "digits": digits,
+                "point": point,
+                "time": int(df["time"].iloc[-1]),
+                "contract_size": float(spec["contract_size"]),
+                "tick_value": float(spec["tick_value"]),
+                "tick_size": point,
+                "volume_min": 0.01,
+                "volume_max": 200.0,
+                "volume_step": 0.01,
+                "provider_label": f"Yahoo Crypto 24/7 ({yf_sym})",
+                "ws_binance_symbol": None,
+                "market_closed": False,
+            }
+            self._set_cached(cache_key, tick)
+            return dict(tick)
+
         raw_bid = float(data["bidPrice"])
         raw_ask = float(data["askPrice"])
         digits = _infer_digits_from_price(raw_bid, int(spec["digits"]))
@@ -836,12 +890,26 @@ class PublicMarketFeed:
         if cached is not None:
             return cached.copy()
 
-        resp = self._http.get(
-            "https://api.binance.com/api/v3/klines",
-            params={"symbol": binance_symbol, "interval": interval, "limit": limit},
-        )
-        resp.raise_for_status()
-        rows = resp.json()
+        rows = None
+        for base in BINANCE_BASES:
+            try:
+                resp = self._http.get(
+                    f"{base}/api/v3/klines",
+                    params={"symbol": binance_symbol, "interval": interval, "limit": limit},
+                )
+                resp.raise_for_status()
+                rows = resp.json()
+                break
+            except Exception:
+                continue
+
+        if not rows:
+            # Fallback to Yahoo Finance crypto pair so US Vercel servers never fail with HTTP 451
+            yf_sym = _binance_to_yahoo_symbol(binance_symbol)
+            df = self._fetch_yahoo_candles(yf_sym, tf, count=count)
+            self._set_cached(cache_key, df)
+            return df.copy()
+
         records = [
             {
                 "time": int(r[0]) // 1000,
@@ -963,7 +1031,9 @@ class PublicMarketFeed:
                 )
                 .dropna()
             )
-            agg["time"] = (agg.index.astype("int64") // 10**9).astype("int64")
+            agg["time"] = (
+                (agg.index - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta("1s")
+            ).astype("int64")
             df = agg[["time", "open", "high", "low", "close", "tick_volume"]].reset_index(drop=True)
 
         df = df.tail(count).reset_index(drop=True)
@@ -1037,7 +1107,9 @@ class PublicMarketFeed:
                 )
                 .dropna()
             )
-            agg["time"] = (agg.index.astype("int64") // 10**9).astype("int64")
+            agg["time"] = (
+                (agg.index - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta("1s")
+            ).astype("int64")
             df = agg[["time", "open", "high", "low", "close", "tick_volume"]].reset_index(drop=True)
 
         df = df.tail(count).reset_index(drop=True)

@@ -33,6 +33,23 @@ export interface LinePoint {
   color?: string;
 }
 
+export interface ChartTrendline {
+  kind: 'uptrend' | 'downtrend' | string;
+  label: string;
+  color: string;
+  broken: boolean;
+  points: Array<{ time: number; value: number }>;
+}
+
+export interface ChartMarker {
+  time: number;
+  position: 'aboveBar' | 'belowBar';
+  color: string;
+  shape: 'circle' | 'arrowUp' | 'arrowDown';
+  text: string;
+  kind: 'swing' | 'signal' | string;
+}
+
 export interface TickData {
   symbol: string;
   bid: number;
@@ -49,6 +66,7 @@ export interface TickData {
 export interface SRLevel {
   price: number;
   touches?: number;
+  distance_atr?: number;
   strength?: string;
 }
 
@@ -69,6 +87,19 @@ export interface TradePlan {
   note?: string;
 }
 
+export interface AnalysisReason {
+  type?: 'bullish' | 'bearish' | 'warning' | 'neutral' | string;
+  text: string;
+}
+
+export interface DetectedPattern {
+  code?: string;
+  name?: string;
+  label?: string;
+  bias: string;
+  score?: number;
+}
+
 export interface AnalysisData {
   symbol: string;
   entry_tf: string;
@@ -78,6 +109,7 @@ export interface AnalysisData {
     code: string;
     label: string;
     hint?: string;
+    detail?: string;
   };
   verdict: 'STRONG_BUY' | 'BUY' | 'NEUTRAL' | 'SELL' | 'STRONG_SELL';
   verdict_label: string;
@@ -118,8 +150,8 @@ export interface AnalysisData {
     supports: SRLevel[];
     resistances: SRLevel[];
   };
-  patterns: Array<{ name: string; bias: string; detail?: string }>;
-  reasons: Array<{ text: string; tone?: string } | string>;
+  patterns: DetectedPattern[];
+  reasons: Array<AnalysisReason | string>;
   trade_plan: TradePlan;
   chart_meta: {
     bars_count: number;
@@ -136,6 +168,8 @@ export interface AnalysisData {
     ema200: LinePoint[];
     rsi: LinePoint[];
     macd_hist: LinePoint[];
+    trendlines?: ChartTrendline[];
+    markers?: ChartMarker[];
     ema_explain?: string;
   };
 }
@@ -179,21 +213,23 @@ export interface ScanResponse {
   items: ScanItem[];
 }
 
+export interface AIReportPayload {
+  mode: string;
+  provider: string;
+  model: string;
+  generated_at_vn: string;
+  markdown: string;
+  llm_used: boolean;
+  hint?: string;
+}
+
 export interface AIResponse {
   symbol: string;
   entry_tf: string;
   trend_tf: string;
   score: number;
   verdict_label: string;
-  ai: {
-    mode: string;
-    provider: string;
-    model: string;
-    generated_at_vn: string;
-    markdown: string;
-    llm_used: boolean;
-    hint?: string;
-  };
+  ai: AIReportPayload;
 }
 
 export interface BacktestTrade {
@@ -251,8 +287,10 @@ export interface BacktestResponse {
   trades: BacktestTrade[];
 }
 
+export type AIProviderId = 'gemini' | 'claude' | 'openai' | 'groq' | 'deepseek' | 'custom';
+
 export interface LocalAISettings {
-  provider: 'gemini' | 'openai' | 'groq' | 'deepseek' | 'custom';
+  provider: AIProviderId;
   apiKey: string;
   model: string;
   baseUrl: string;
@@ -276,10 +314,65 @@ export interface LocalPaperTrade {
   closedAt?: string;
   note: string;
   score?: number;
+  source?: 'USER' | 'AI_AUTO';
+  mtfAligned?: boolean;
+  counterTrend?: boolean;
+  rsiAtEntry?: number;
+  htfBias?: string;
 }
 
 export interface LocalPaperPortfolio {
   initialBalance: number;
   cashBalance: number;
   trades: LocalPaperTrade[];
+}
+
+export interface AutoPlanItem {
+  symbol: string;
+  short: string;
+  category: string;
+  direction: 'BUY' | 'SELL';
+  entry: number;
+  sl: number;
+  tp1: number;
+  tp2?: number | null;
+  digits: number;
+  score: number;
+  verdict_label: string;
+  mtf_aligned: boolean;
+  counter_trend: boolean;
+  rsi: number;
+  htf_bias: string;
+  entry_tf: string;
+  trend_tf: string;
+  headline: string;
+}
+
+export interface AutoPlanResponse {
+  scanned_count: number;
+  qualified_count: number;
+  plans: AutoPlanItem[];
+}
+
+export interface SelfLearningStats {
+  closedCount: number;
+  winRate: number;
+  profitFactor: number;
+  buyWinRate: number | null;
+  buyCount: number;
+  sellWinRate: number | null;
+  sellCount: number;
+  alignedWinRate: number | null;
+  alignedCount: number;
+  counterWinRate: number | null;
+  counterCount: number;
+  highScoreWinRate: number | null;
+  highScoreCount: number;
+  midScoreWinRate: number | null;
+  midScoreCount: number;
+  recommendedMinScore: number;
+  recommendRequireMtfAligned: boolean;
+  recommendedRiskPct: number;
+  lessons: string[];
+  promptSummary: string;
 }
