@@ -3,7 +3,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
-data/
+/data/
 
 # Node / Vite frontend
 frontend/node_modules/
