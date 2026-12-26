@@ -25,6 +25,7 @@ from app.mt5_client import MT5ReadOnlyClient
 from app.paper_trader import PaperTradingEngine
 from app.paths import get_data_dir
 from app.public_feed import PublicMarketFeed
+from app.self_learner import train_symbol_ai_model
 
 DATA_DIR = get_data_dir()
 ALERT_STORE = os.path.join(DATA_DIR, "alerts.json")
@@ -89,6 +90,15 @@ class AutoPlanRequest(BaseModel):
     exclude_symbols: List[str] = Field(default_factory=list)
     risk_pct: float = Field(default=1.5, gt=0.1, le=10.0)
     balance: float = Field(default=10000.0, gt=0)
+
+
+class TrainSymbolRequest(BaseModel):
+    symbol: str = Field(default="FPT.VN", max_length=32)
+    entry_tf: str = Field(default="H4")
+    trend_tf: str = Field(default="D1")
+    direction_pref: str = Field(default="auto")  # auto | BUY_ONLY | BOTH
+    demo: bool = Field(default=False)
+    scenario: str = Field(default="uptrend")
 
 
 class PaperOpenRequest(BaseModel):
@@ -1031,3 +1041,47 @@ def api_paper_auto_plan(req: AutoPlanRequest) -> Dict[str, Any]:
         "qualified_count": len(qualified),
         "plans": plans,
     }
+
+
+@app.post("/api/ai/train-symbol")
+def api_ai_train_symbol(req: TrainSymbolRequest) -> Dict[str, Any]:
+    """Per-symbol Walk-Forward AI Self-Training (70% Train -> 30% Unseen Blind Test)."""
+    etf = req.entry_tf.upper()
+    ttf = req.trend_tf.upper()
+    if etf not in TIMEFRAME_MINUTES or ttf not in TIMEFRAME_MINUTES:
+        raise HTTPException(status_code=400, detail="Khung thời gian không hợp lệ.")
+
+    if req.demo:
+        entry_df = generate_demo_candles(tf=etf, count=700, scenario=req.scenario)
+        trend_df = generate_demo_candles(tf=ttf, count=450, scenario=req.scenario)
+        tick = generate_demo_tick(float(entry_df.iloc[-1]["close"]))
+        tick["symbol"] = req.symbol.upper().strip() or "DEMO"
+    else:
+        try:
+            bundle = public_feed.get_bundle(
+                symbol=req.symbol,
+                entry_tf=etf,
+                trend_tf=ttf,
+                count=1000,
+                force_gold_247=(req.symbol.upper().strip() == "PAXGUSDT"),
+            )
+            entry_df = bundle["entry_df"]
+            trend_df = bundle["trend_df"]
+            tick = bundle["tick"]
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Không tải được lịch sử nến để huấn luyện AI cho {req.symbol}: {exc}",
+            ) from exc
+
+    try:
+        return train_symbol_ai_model(
+            entry_df=entry_df,
+            trend_df=trend_df,
+            tick=tick,
+            entry_tf=etf,
+            trend_tf=ttf,
+            direction_pref=req.direction_pref,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

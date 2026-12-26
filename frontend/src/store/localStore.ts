@@ -1,14 +1,17 @@
 import type {
+  AnalysisData,
   LocalAISettings,
   LocalPaperPortfolio,
   LocalPaperTrade,
   SelfLearningStats,
+  SymbolLearnedModel,
   TickData,
 } from '../types';
 
 const PAPER_KEY = 'stocksense_paper_portfolio_v1';
 const LESSON_KEY = 'stocksense_completed_lessons_v1';
 const AI_KEY = 'stocksense_ai_settings_v1';
+const SYMBOL_MODELS_KEY = 'stocksense_symbol_models_v1';
 
 export const DEFAULT_PORTFOLIO: LocalPaperPortfolio = {
   initialBalance: 10000,
@@ -226,13 +229,21 @@ function calcWr(trades: LocalPaperTrade[]): number | null {
 }
 
 /**
- * AI Self-Learning Engine:
- * Analyzes closed virtual trades to discover which setups actually won vs lost,
- * adapts signal thresholds & MTF filters automatically, and produces a live learning context
- * fed directly into Gemini / Claude / OpenAI / Built-in AI decisions.
+ * AI Self-Learning Engine (Supports both Per-Symbol Focused Learning and Portfolio-Wide Learning):
+ * Merges a symbol's Walk-Forward trained model (70% Train -> 30% Unseen Test) with real live
+ * closed paper trades on that exact symbol (or portfolio-wide when focusSymbol is omitted).
  */
-export function computeSelfLearningStats(portfolio: LocalPaperPortfolio): SelfLearningStats {
-  const closed = portfolio.trades.filter((t) => t.status !== 'OPEN');
+export function computeSelfLearningStats(
+  portfolio: LocalPaperPortfolio,
+  focusSymbol?: string,
+  symbolModel?: SymbolLearnedModel | null
+): SelfLearningStats {
+  const normFocus = focusSymbol ? focusSymbol.toUpperCase().trim() : '';
+  const allClosed = portfolio.trades.filter((t) => t.status !== 'OPEN');
+  const closed = normFocus
+    ? allClosed.filter((t) => t.symbol.toUpperCase() === normFocus)
+    : allClosed;
+
   const wins = closed.filter((t) => t.pnlUsd > 0);
   const losses = closed.filter((t) => t.pnlUsd <= 0);
   const grossWin = wins.reduce((s, t) => s + t.pnlUsd, 0);
@@ -258,32 +269,35 @@ export function computeSelfLearningStats(portfolio: LocalPaperPortfolio): SelfLe
   const highScoreWinRate = calcWr(highScore);
   const midScoreWinRate = calcWr(midScore);
 
-  let recommendedMinScore = 35;
-  let recommendRequireMtfAligned = false;
-  let recommendedRiskPct = 1.5;
+  let recommendedMinScore = symbolModel?.learned_rules.min_score ?? 35;
+  let recommendRequireMtfAligned = symbolModel?.learned_rules.require_mtf_aligned ?? false;
+  let recommendedRiskPct = symbolModel?.learned_rules.recommended_risk_pct ?? 1.5;
   const lessons: string[] = [];
 
-  if (closed.length === 0) {
+  if (symbolModel) {
+    lessons.push(...symbolModel.insights.slice(0, 2));
+  }
+
+  if (closed.length === 0 && !symbolModel) {
     lessons.push(
-      'Chưa có lệnh giả lập nào đóng để tự học. Hãy bấm "AI Tự Quét & Mở Lệnh" hoặc tự vào vài lệnh mẫu rồi theo dõi kết quả ĐÚNG/SAI!'
+      normFocus
+        ? `Chưa huấn luyện AI cho riêng ${normFocus}. Hãy bấm "Huấn luyện AI Tự Học cho ${normFocus}" để AI tự thử nghiệm trên 70% lịch sử và kiểm chứng mù trên 30% dữ liệu mới ngay lập tức!`
+        : 'Chưa có dữ liệu tự học. Hãy chọn 1 mã bạn quan tâm và bấm Huấn luyện AI Tự Học hoặc mở lệnh giả lập để AI tích lũy kinh nghiệm.'
     );
-  } else {
+  } else if (closed.length > 0) {
     if (winRate < 42 && closed.length >= 3) {
-      recommendedMinScore = 50;
-      recommendedRiskPct = 1.0;
+      recommendedMinScore = Math.max(recommendedMinScore, 50);
+      recommendedRiskPct = Math.min(recommendedRiskPct, 1.0);
       lessons.push(
-        `Tỷ lệ thắng hiện tại (${winRate}%) còn thấp → AI tự động nâng ngưỡng lọc điểm lên ≥ 50 và hạ rủi ro về 1%/lệnh để lọc bớt nhiễu.`
+        `Lệnh giả lập thực tế${normFocus ? ` trên ${normFocus}` : ''} đạt Win Rate ${winRate}% (${closed.length} lệnh) → AI tự nâng ngưỡng điểm lên ≥ ${recommendedMinScore} và hạ rủi ro xuống ${recommendedRiskPct}%.`
       );
-    } else if (winRate >= 58 && profitFactor >= 1.4 && closed.length >= 4) {
-      recommendedMinScore = 35;
-      recommendedRiskPct = 1.5;
+    } else if (winRate >= 58 && profitFactor >= 1.4 && closed.length >= 3) {
       lessons.push(
-        `Chiến lược đang hiệu quả tốt (Win Rate ${winRate}%, Profit Factor ${profitFactor}) → Giữ nguyên kỷ luật SL/TP hiện tại.`
+        `Lệnh giả lập thực tế${normFocus ? ` trên ${normFocus}` : ''} đang rất tốt (Win Rate ${winRate}%, PF ${profitFactor}) → Tiếp tục duy trì kỷ luật hiện tại.`
       );
     } else {
-      recommendedMinScore = 40;
       lessons.push(
-        `Đã học từ ${closed.length} lệnh đã đóng (Win Rate ${winRate}%, PF ${profitFactor}) → Ưu tiên các thiết lập có điểm ≥ 40 và R:R ≥ 1.5.`
+        `Đã tích lũy ${closed.length} lệnh giả lập thực tế${normFocus ? ` trên ${normFocus}` : ''} (Win Rate ${winRate}%, PF ${profitFactor}).`
       );
     }
 
@@ -294,30 +308,7 @@ export function computeSelfLearningStats(portfolio: LocalPaperPortfolio): SelfLe
     ) {
       recommendRequireMtfAligned = true;
       lessons.push(
-        `Thuận xu hướng lớn thắng ${alignedWinRate}% (${aligned.length} lệnh) vượt trội ngược xu hướng ${counterWinRate}% (${counter.length} lệnh) → AI tự bật bộ lọc Bắt buộc đồng pha 2 khung.`
-      );
-    } else if (counterWinRate !== null && counterWinRate < 40 && counter.length >= 2) {
-      recommendRequireMtfAligned = true;
-      lessons.push(
-        `Các lệnh ngược/lệch xu hướng lớn chỉ thắng ${counterWinRate}% → AI tự loại bỏ các tín hiệu ngược pha khung lớn.`
-      );
-    }
-
-    if (
-      highScoreWinRate !== null &&
-      midScoreWinRate !== null &&
-      highScoreWinRate > midScoreWinRate + 10
-    ) {
-      recommendedMinScore = Math.max(recommendedMinScore, 50);
-      lessons.push(
-        `Tín hiệu mạnh (≥50đ) thắng ${highScoreWinRate}% cao hơn vùng trung bình 30–49đ (${midScoreWinRate}%) → Nên kiên nhẫn chờ tín hiệu mạnh.`
-      );
-    }
-
-    if (buyWinRate !== null && sellWinRate !== null && Math.abs(buyWinRate - sellWinRate) >= 20) {
-      const better = buyWinRate > sellWinRate ? 'MUA (BUY)' : 'BÁN (SELL)';
-      lessons.push(
-        `Chiều ${better} đang cho tỷ lệ thắng cao hơn rõ rệt (BUY ${buyWinRate}% vs SELL ${sellWinRate}%).`
+        `Thuận xu hướng lớn thắng ${alignedWinRate}% vượt trội ngược pha ${counterWinRate}% → Bật lọc đồng pha 2 khung.`
       );
     }
   }
@@ -330,20 +321,27 @@ export function computeSelfLearningStats(portfolio: LocalPaperPortfolio): SelfLe
     )
     .join('\n');
 
-  const promptSummary =
-    closed.length === 0
-      ? ''
-      : [
-          `Tổng lệnh đã đóng: ${closed.length} | Win Rate: ${winRate}% | Profit Factor: ${profitFactor}`,
-          `Chiều MUA: ${buyWinRate !== null ? `${buyWinRate}% (${buys.length} lệnh)` : 'chưa có'} | Chiều BÁN: ${sellWinRate !== null ? `${sellWinRate}% (${sells.length} lệnh)` : 'chưa có'}`,
-          `Thuận xu hướng lớn: ${alignedWinRate !== null ? `${alignedWinRate}% (${aligned.length} lệnh)` : 'chưa có'} | Lệch/ngược xu hướng: ${counterWinRate !== null ? `${counterWinRate}% (${counter.length} lệnh)` : 'chưa có'}`,
-          `Bộ lọc AI tự điều chỉnh: ngưỡng điểm tối thiểu ≥ ${recommendedMinScore}, bắt buộc đồng pha = ${recommendRequireMtfAligned ? 'CÓ' : 'KHÔNG'}, rủi ro khuyến nghị = ${recommendedRiskPct}%.`,
-          'Bài học rút ra:',
-          ...lessons.map((l) => `- ${l}`),
-          recentLines ? `8 lệnh gần nhất:\n${recentLines}` : '',
+  const modelPart = symbolModel
+    ? [
+        `HỒ SƠ AI TỰ HỌC RIÊNG CHO MÃ ${symbolModel.symbol} (${symbolModel.entry_tf}/${symbolModel.trend_tf}, huấn luyện lúc ${symbolModel.trained_at_vn}):`,
+        `- Đánh giá kiểm chứng mù 30% dữ liệu mới: ${symbolModel.verdict_label}`,
+        `- Quy tắc AI tối ưu riêng cho ${symbolModel.symbol}: Chiều=${symbolModel.learned_rules.direction_mode}, Điểm≥${symbolModel.learned_rules.min_score}, R:R=1:${symbolModel.learned_rules.tp_rr}, Đồng pha=${symbolModel.learned_rules.require_mtf_aligned ? 'CÓ' : 'KHÔNG'}, Né RSI cực đoan=${symbolModel.learned_rules.avoid_rsi_extreme ? 'CÓ' : 'KHÔNG'}, Rủi ro=${symbolModel.learned_rules.recommended_risk_pct}%.`,
+        `- Kết quả Train 70%: ${symbolModel.train_metrics.win_rate}% WR, ${symbolModel.train_metrics.net_pnl_pct >= 0 ? '+' : ''}${symbolModel.train_metrics.net_pnl_pct}% (${symbolModel.train_metrics.trades} lệnh).`,
+        `- Kết quả Test mù 30% dữ liệu mới: ${symbolModel.test_metrics.win_rate}% WR, ${symbolModel.test_metrics.net_pnl_pct >= 0 ? '+' : ''}${symbolModel.test_metrics.net_pnl_pct}%, PF=${symbolModel.test_metrics.profit_factor} (${symbolModel.test_metrics.trades} lệnh) vs Mặc định ${symbolModel.baseline_test_metrics.net_pnl_pct >= 0 ? '+' : ''}${symbolModel.baseline_test_metrics.net_pnl_pct}%.`,
+      ].join('\n')
+    : '';
+
+  const livePart =
+    closed.length > 0
+      ? [
+          `LỊCH SỬ LỆNH GIẢ LẬP LIVE${normFocus ? ` RIÊNG MÃ ${normFocus}` : ''}: ${closed.length} lệnh đã đóng | Win Rate: ${winRate}% | Profit Factor: ${profitFactor}`,
+          recentLines ? `Các lệnh gần nhất:\n${recentLines}` : '',
         ]
           .filter(Boolean)
-          .join('\n');
+          .join('\n')
+      : '';
+
+  const promptSummary = [modelPart, livePart].filter(Boolean).join('\n\n');
 
   return {
     closedCount: closed.length,
@@ -367,6 +365,125 @@ export function computeSelfLearningStats(portfolio: LocalPaperPortfolio): SelfLe
     lessons,
     promptSummary,
   };
+}
+
+export interface SymbolAIDecision {
+  action: 'APPROVE_BUY' | 'APPROVE_SELL' | 'WAIT';
+  badge: string;
+  reasons: string[];
+  suggestedTp1?: number;
+  suggestedSl?: number;
+  suggestedEntry?: number;
+  recommendedRiskPct: number;
+  tpRr: number;
+}
+
+export function evaluateSymbolDecision(
+  analysis: AnalysisData,
+  model: SymbolLearnedModel | null | undefined,
+  liveStats: SelfLearningStats
+): SymbolAIDecision {
+  const digits = analysis.tick.digits ?? 2;
+  const rules = model?.learned_rules;
+  const minScore = rules ? Math.max(rules.min_score, liveStats.closedCount >= 3 && liveStats.winRate < 42 ? 50 : rules.min_score) : liveStats.recommendedMinScore;
+  const tpRr = rules?.tp_rr ?? 1.5;
+  const dirMode = rules?.direction_mode ?? (analysis.symbol.toUpperCase().endsWith('.VN') ? 'BUY_ONLY' : 'BOTH');
+  const reqMtf = rules?.require_mtf_aligned ?? liveStats.recommendRequireMtfAligned;
+  const avoidRsi = rules?.avoid_rsi_extreme ?? true;
+  const riskPct = rules?.recommended_risk_pct ?? liveStats.recommendedRiskPct;
+
+  const reasons: string[] = [];
+  const score = analysis.score;
+  const dir: 'BUY' | 'SELL' = score >= 0 ? 'BUY' : 'SELL';
+
+  let blocked = false;
+
+  if (Math.abs(score) < minScore) {
+    blocked = true;
+    reasons.push(`Điểm hiện tại (${score >= 0 ? '+' : ''}${score}đ) chưa đạt ngưỡng AI tự học riêng mã này (cần ≥ ${minScore}đ).`);
+  } else {
+    reasons.push(`Điểm tín hiệu (${score >= 0 ? '+' : ''}${score}đ) đạt chuẩn tự học ≥ ${minScore}đ.`);
+  }
+
+  if (dirMode === 'BUY_ONLY' && dir === 'SELL') {
+    blocked = true;
+    reasons.push(`Hồ sơ tự học ${analysis.symbol} chỉ cho phép chiều MUA (chuẩn cổ phiếu cơ sở) — bỏ qua tín hiệu BÁN.`);
+  } else if (dirMode === 'SELL_ONLY' && dir === 'BUY') {
+    blocked = true;
+    reasons.push(`Hồ sơ tự học ${analysis.symbol} chỉ ưu tiên chiều BÁN theo xu hướng giảm chủ đạo — bỏ qua tín hiệu MUA.`);
+  }
+
+  if (reqMtf && !analysis.mtf_aligned) {
+    blocked = true;
+    reasons.push(`Khung vào lệnh (${analysis.entry_tf}) chưa đồng pha với xu hướng chính (${analysis.trend_tf}) — quy tắc tự học yêu cầu đồng pha.`);
+  } else if (analysis.mtf_aligned) {
+    reasons.push(`Đồng pha đẹp giữa khung ${analysis.entry_tf} và khung lớn ${analysis.trend_tf}.`);
+  }
+
+  if (avoidRsi) {
+    if (dir === 'BUY' && analysis.indicators.rsi > 72) {
+      blocked = true;
+      reasons.push(`RSI = ${analysis.indicators.rsi.toFixed(1)} đang quá mua (>72) — quy tắc tự học chặn mua đuổi.`);
+    } else if (dir === 'SELL' && analysis.indicators.rsi < 28) {
+      blocked = true;
+      reasons.push(`RSI = ${analysis.indicators.rsi.toFixed(1)} đang quá bán (<28) — quy tắc tự học chặn bán đuổi.`);
+    }
+  }
+
+  if (model && model.verdict === 'NEEDS_CAUTION') {
+    reasons.push(`⚠️ Lưu ý: trên 30% dữ liệu kiểm chứng mù, ${analysis.symbol} đang khó đoán — chỉ nên thử bằng tiền ảo với rủi ro nhỏ ${riskPct}%.`);
+  }
+
+  const entry = dir === 'BUY' ? analysis.tick.ask : analysis.tick.bid;
+  const atr = Math.max(analysis.indicators.atr || entry * 0.015, entry * 0.004);
+  const slDist = atr * 1.5;
+  const suggestedSl = Number((dir === 'BUY' ? Math.max(entry - slDist, 0.01) : entry + slDist).toFixed(digits));
+  const suggestedTp1 = Number((dir === 'BUY' ? entry + slDist * tpRr : Math.max(entry - slDist * tpRr, 0.01)).toFixed(digits));
+
+  if (blocked) {
+    return {
+      action: 'WAIT',
+      badge: '⛔ AI TỰ HỌC KHUYÊN ĐỨNG NGOÀI',
+      reasons,
+      suggestedEntry: entry,
+      suggestedSl,
+      suggestedTp1,
+      recommendedRiskPct: riskPct,
+      tpRr,
+    };
+  }
+
+  return {
+    action: dir === 'BUY' ? 'APPROVE_BUY' : 'APPROVE_SELL',
+    badge: dir === 'BUY' ? `✅ AI TỰ HỌC ĐỀ XUẤT MUA (R:R 1:${tpRr})` : `✅ AI TỰ HỌC ĐỀ XUẤT BÁN (R:R 1:${tpRr})`,
+    reasons,
+    suggestedEntry: entry,
+    suggestedSl,
+    suggestedTp1,
+    recommendedRiskPct: riskPct,
+    tpRr,
+  };
+}
+
+export function loadSymbolModels(): Record<string, SymbolLearnedModel> {
+  try {
+    const raw = localStorage.getItem(SYMBOL_MODELS_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, SymbolLearnedModel>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveSymbolModel(model: SymbolLearnedModel): Record<string, SymbolLearnedModel> {
+  const all = loadSymbolModels();
+  const key = model.symbol.toUpperCase().trim();
+  const next = { ...all, [key]: model };
+  try {
+    localStorage.setItem(SYMBOL_MODELS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore quota errors
+  }
+  return next;
 }
 
 export function loadCompletedLessons(): string[] {

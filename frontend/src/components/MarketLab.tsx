@@ -18,7 +18,12 @@ import {
 } from 'lucide-react';
 import { askAIAnalysis, getAnalysis, getLiveTick, getSymbols, scanCategory } from '../api';
 import { CandlestickChart } from './CandlestickChart';
-import { formatPrice, type OpenTradeInput } from '../store/localStore';
+import { SymbolSelfLearnerCard } from './SymbolSelfLearnerCard';
+import {
+  evaluateSymbolDecision,
+  formatPrice,
+  type OpenTradeInput,
+} from '../store/localStore';
 import type {
   AIResponse,
   AnalysisResponse,
@@ -27,6 +32,7 @@ import type {
   ScanItem,
   SelfLearningStats,
   SymbolItem,
+  SymbolLearnedModel,
 } from '../types';
 
 interface Props {
@@ -34,6 +40,8 @@ interface Props {
   onSymbolChange: (sym: string) => void;
   aiSettings: LocalAISettings;
   onOpenAIModal: () => void;
+  symbolModel: SymbolLearnedModel | null;
+  onModelTrained: (model: SymbolLearnedModel) => void;
   selfLearning: SelfLearningStats;
   onOpenPaperTrade: (params: OpenTradeInput) => void;
 }
@@ -57,6 +65,8 @@ export function MarketLab({
   onSymbolChange,
   aiSettings,
   onOpenAIModal,
+  symbolModel,
+  onModelTrained,
   selfLearning,
   onOpenPaperTrade,
 }: Props) {
@@ -197,21 +207,27 @@ export function MarketLab({
     }
   };
 
-  const handleQuickPaperTrade = (dir: 'BUY' | 'SELL') => {
+  const handleQuickPaperTrade = (dir: 'BUY' | 'SELL', useLearnedParams = false) => {
     if (!data?.analysis) return;
     const a = data.analysis;
     const digits = a.tick.digits ?? 2;
     const entry = dir === 'BUY' ? a.tick.ask : a.tick.bid;
     const atr = Math.max(a.indicators.atr || entry * 0.015, entry * 0.005);
     const plan = a.trade_plan;
+    const rr = useLearnedParams && symbolModel ? symbolModel.learned_rules.tp_rr : 1.5;
+    const chosenRisk =
+      useLearnedParams && symbolModel ? symbolModel.learned_rules.recommended_risk_pct : riskPct;
 
-    const usePlan = plan.active && plan.direction === dir && plan.sl && plan.tp1;
+    const usePlan = !useLearnedParams && plan.active && plan.direction === dir && plan.sl && plan.tp1;
+    const slDist = atr * 1.5;
     const sl = usePlan
       ? Number(plan.sl)
-      : Number((dir === 'BUY' ? entry - atr * 1.5 : entry + atr * 1.5).toFixed(digits));
+      : Number((dir === 'BUY' ? Math.max(entry - slDist, 0.01) : entry + slDist).toFixed(digits));
     const tp1 = usePlan
       ? Number(plan.tp1)
-      : Number((dir === 'BUY' ? entry + atr * 2.25 : entry - atr * 2.25).toFixed(digits));
+      : Number(
+          (dir === 'BUY' ? entry + slDist * rr : Math.max(entry - slDist * rr, 0.01)).toFixed(digits)
+        );
 
     onOpenPaperTrade({
       symbol: a.symbol,
@@ -219,17 +235,21 @@ export function MarketLab({
       entryPrice: entry,
       sl,
       tp1,
-      riskPct,
+      riskPct: chosenRisk,
       digits,
-      note: `${a.verdict_label} (${a.score >= 0 ? '+' : ''}${a.score}đ) • ${a.beginner_summary.headline}`,
+      note: `${useLearnedParams ? '[AI TỰ HỌC] ' : ''}${a.verdict_label} (${
+        a.score >= 0 ? '+' : ''
+      }${a.score}đ, R:R 1:${rr}) • ${a.beginner_summary.headline}`,
       score: a.score,
-      source: 'USER',
+      source: useLearnedParams ? 'AI_AUTO' : 'USER',
       mtfAligned: a.mtf_aligned,
       counterTrend: a.counter_trend,
       rsiAtEntry: a.indicators.rsi,
       htfBias: a.htf.bias,
     });
-    setTradeToast(`Đã mở lệnh giả lập ${dir} ${a.symbol} với SL/TP tự động (đã ghi nhật ký tự học)!`);
+    setTradeToast(
+      `Đã mở lệnh giả lập ${dir} ${a.symbol} (R:R 1:${rr}, rủi ro ${chosenRisk}%) vào nhật ký tự học!`
+    );
     setTimeout(() => setTradeToast(''), 4500);
   };
 
@@ -244,10 +264,9 @@ export function MarketLab({
     return 'bg-amber-500/15 text-amber-300 border-amber-500/40';
   };
 
-  const passesSelfLearning =
-    analysis &&
-    Math.abs(analysis.score) >= selfLearning.recommendedMinScore &&
-    (!selfLearning.recommendRequireMtfAligned || analysis.mtf_aligned);
+  const aiDecision = analysis
+    ? evaluateSymbolDecision(analysis, symbolModel, selfLearning)
+    : null;
 
   return (
     <div className="space-y-5">
@@ -650,46 +669,72 @@ export function MarketLab({
                 </div>
               </div>
             </div>
+
+            {/* Dedicated Per-Symbol AI Self-Learning Trainer right below the Chart */}
+            <SymbolSelfLearnerCard
+              symbol={analysis.symbol}
+              entryTf={entryTf}
+              trendTf={trendTf}
+              demoMode={demoMode}
+              model={symbolModel}
+              onModelTrained={onModelTrained}
+            />
           </div>
 
-          {/* Right Column: Trade Plan + Self-Learning Gate + AI Tutor */}
+          {/* Right Column: Trade Plan + Per-Symbol AI Decision + AI Tutor */}
           <div className="space-y-5 lg:col-span-4">
-            {/* Risk-Managed Plan & Quick Paper Trade */}
+            {/* Risk-Managed Plan & Per-Symbol Self-Learning Decision */}
             <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5">
               <div className="flex items-center justify-between">
                 <h3 className="flex items-center gap-2 text-sm font-bold text-white">
                   <Briefcase className="h-4 w-4 text-sky-400" />
-                  Kế hoạch mẫu &amp; Thực hành Tiền Ảo
+                  Quyết định AI Tự Học &amp; Lệnh Mẫu
                 </h3>
-                <span className="text-[11px] text-slate-400">Rủi ro {riskPct}%</span>
+                <span className="text-[11px] text-slate-400">
+                  Rủi ro {aiDecision?.recommendedRiskPct ?? riskPct}%
+                </span>
               </div>
 
-              {/* Self-Learning Filter Status */}
-              {selfLearning.closedCount > 0 && (
+              {/* Per-Symbol Self-Learning Decision Verdict */}
+              {aiDecision && (
                 <div
-                  className={`mt-3 flex items-start gap-2 rounded-xl border p-2.5 text-[11px] ${
-                    passesSelfLearning
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
-                      : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                  className={`mt-3 rounded-xl border p-3 text-xs ${
+                    aiDecision.action === 'APPROVE_BUY'
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-100'
+                      : aiDecision.action === 'APPROVE_SELL'
+                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-100'
+                        : 'border-amber-500/35 bg-amber-500/10 text-amber-100'
                   }`}
                 >
-                  <Brain className="mt-0.5 h-4 w-4 shrink-0" />
-                  <div>
-                    <strong>Bộ lọc AI Tự Học ({selfLearning.closedCount} lệnh): </strong>
-                    {passesSelfLearning ? (
-                      <span>
-                        <CheckCircle2 className="inline h-3 w-3 text-emerald-400" /> Đạt chuẩn tự học
-                        (≥{selfLearning.recommendedMinScore}đ
-                        {selfLearning.recommendRequireMtfAligned ? ', đồng pha 2 khung' : ''}).
-                      </span>
-                    ) : (
-                      <span>
-                        Chưa đạt ngưỡng tự học (cần ≥{selfLearning.recommendedMinScore}đ
-                        {selfLearning.recommendRequireMtfAligned ? ' và đồng pha khung lớn' : ''}). Nên
-                        thận trọng!
-                      </span>
-                    )}
+                  <div className="flex items-center gap-1.5 font-bold">
+                    <Brain className="h-4 w-4 shrink-0" />
+                    <span>{aiDecision.badge}</span>
                   </div>
+                  <ul className="mt-1.5 space-y-1 text-[11px] opacity-90">
+                    {aiDecision.reasons.map((r, i) => (
+                      <li key={i}>• {r}</li>
+                    ))}
+                  </ul>
+                  {!symbolModel && (
+                    <p className="mt-2 border-t border-white/10 pt-1.5 text-[10px] text-purple-200">
+                      💡 Kéo xuống khung <strong>AI Tự Học Chuyên Sâu Cho {analysis.symbol}</strong>{' '}
+                      bên trái để huấn luyện bộ quy tắc riêng cho mã này trong 2 giây!
+                    </p>
+                  )}
+                  {symbolModel && aiDecision.action !== 'WAIT' && (
+                    <button
+                      onClick={() =>
+                        handleQuickPaperTrade(
+                          aiDecision.action === 'APPROVE_BUY' ? 'BUY' : 'SELL',
+                          true
+                        )
+                      }
+                      className="mt-2.5 w-full rounded-lg bg-purple-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-purple-400"
+                    >
+                      <CheckCircle2 className="mr-1 inline h-3.5 w-3.5" />
+                      Mở lệnh giả lập theo AI Tự Học (R:R 1:{aiDecision.tpRr})
+                    </button>
+                  )}
                 </div>
               )}
 

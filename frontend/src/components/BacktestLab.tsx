@@ -76,16 +76,12 @@ export function BacktestLab({ defaultSymbol }: Props) {
       lineWidth: 2,
     });
 
-    // Ensure strictly ascending unique timestamps
-    const seen = new Set<number>();
-    const points = res.equity_curve
-      .filter((p) => {
-        if (seen.has(p.time)) return false;
-        seen.add(p.time);
-        return true;
-      })
-      .sort((a, b) => a.time - b.time)
-      .map((p) => ({ time: p.time as UTCTimestamp, value: p.value }));
+    // Map trade index sequentially onto valid ascending timestamps for lightweight-charts
+    const baseTs = Math.floor(Date.now() / 1000) - res.equity_curve.length * 86400;
+    const points = res.equity_curve.map((p, idx) => ({
+      time: (baseTs + idx * 86400) as UTCTimestamp,
+      value: Number(p.equity ?? res.summary.initial_balance),
+    }));
 
     area.setData(points);
     chart.timeScale().fitContent();

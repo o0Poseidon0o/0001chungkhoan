@@ -6,6 +6,7 @@ import type {
   BacktestResponse,
   LocalAISettings,
   ScanResponse,
+  SymbolLearnedModel,
   SymbolsResponse,
   TickData,
 } from './types';
@@ -166,6 +167,26 @@ export function getAutoPaperPlans(params: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
+  });
+}
+
+export function trainSymbolAI(params: {
+  symbol: string;
+  entry_tf: string;
+  trend_tf: string;
+  direction_pref?: 'auto' | 'BUY_ONLY' | 'BOTH';
+  demo?: boolean;
+}): Promise<SymbolLearnedModel> {
+  return fetchJson<SymbolLearnedModel>('/api/ai/train-symbol', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      symbol: params.symbol,
+      entry_tf: params.entry_tf,
+      trend_tf: params.trend_tf,
+      direction_pref: params.direction_pref || 'auto',
+      demo: Boolean(params.demo),
+    }),
   });
 }
 

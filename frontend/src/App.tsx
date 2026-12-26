@@ -19,14 +19,21 @@ import {
   loadAISettings,
   loadCompletedLessons,
   loadPortfolio,
+  loadSymbolModels,
   openPaperTrade,
   resetPortfolio,
   saveAISettings,
   saveCompletedLessons,
+  saveSymbolModel,
   syncPortfolioWithQuotes,
   type OpenTradeInput,
 } from './store/localStore';
-import type { LocalAISettings, LocalPaperPortfolio, TickData } from './types';
+import type {
+  LocalAISettings,
+  LocalPaperPortfolio,
+  SymbolLearnedModel,
+  TickData,
+} from './types';
 
 type TabId = 'market' | 'academy' | 'paper' | 'backtest';
 
@@ -36,10 +43,17 @@ export function App() {
   const [portfolio, setPortfolio] = useState<LocalPaperPortfolio>(() => loadPortfolio());
   const [completedLessons, setCompletedLessons] = useState<string[]>(() => loadCompletedLessons());
   const [aiSettings, setAiSettings] = useState<LocalAISettings>(() => loadAISettings());
+  const [symbolModels, setSymbolModels] = useState<Record<string, SymbolLearnedModel>>(() =>
+    loadSymbolModels()
+  );
   const [showAIModal, setShowAIModal] = useState<boolean>(false);
 
+  const activeSymbolModel = symbolModels[symbol.toUpperCase()] ?? null;
   const stats = useMemo(() => computePortfolioStats(portfolio), [portfolio]);
-  const selfLearning = useMemo(() => computeSelfLearningStats(portfolio), [portfolio]);
+  const symbolSelfLearning = useMemo(
+    () => computeSelfLearningStats(portfolio, symbol, activeSymbolModel),
+    [portfolio, symbol, activeSymbolModel]
+  );
 
   const handleCompleteLesson = (id: string) => {
     if (completedLessons.includes(id)) return;
@@ -51,6 +65,10 @@ export function App() {
   const handleSaveAISettings = (next: LocalAISettings) => {
     setAiSettings(next);
     saveAISettings(next);
+  };
+
+  const handleModelTrained = (model: SymbolLearnedModel) => {
+    setSymbolModels(saveSymbolModel(model));
   };
 
   const handleOpenPaperTrade = (params: OpenTradeInput) => {
@@ -100,7 +118,7 @@ export function App() {
                 StockSense Academy
               </h1>
               <p className="text-[11px] text-slate-400">
-                Học &amp; Thực Hành Chứng Khoán Thông Minh (VN • Mỹ • Crypto • AI Tự Học)
+                Học &amp; Thực Hành Chứng Khoán Thông Minh (VN • Mỹ • Crypto • AI Tự Học 1 Mã)
               </p>
             </div>
           </div>
@@ -161,7 +179,9 @@ export function App() {
             onSymbolChange={setSymbol}
             aiSettings={aiSettings}
             onOpenAIModal={() => setShowAIModal(true)}
-            selfLearning={selfLearning}
+            symbolModel={activeSymbolModel}
+            onModelTrained={handleModelTrained}
+            selfLearning={symbolSelfLearning}
             onOpenPaperTrade={handleOpenPaperTrade}
           />
         )}
@@ -179,8 +199,11 @@ export function App() {
 
         {activeTab === 'paper' && (
           <PaperTradingLab
+            activeSymbol={symbol}
+            onActiveSymbolChange={setSymbol}
+            symbolModels={symbolModels}
+            onModelTrained={handleModelTrained}
             portfolio={portfolio}
-            selfLearning={selfLearning}
             aiSettings={aiSettings}
             onOpenAIModal={() => setShowAIModal(true)}
             onOpenPaperTrade={handleOpenPaperTrade}

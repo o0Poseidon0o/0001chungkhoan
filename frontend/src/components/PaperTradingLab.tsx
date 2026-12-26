@@ -1,28 +1,40 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Bot,
   Brain,
   Briefcase,
+  Globe,
   Loader2,
   Radio,
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Target,
   XCircle,
 } from 'lucide-react';
-import { getAutoPaperPlans, getBatchQuotes, reviewJournalWithAI } from '../api';
-import { computePortfolioStats, formatPrice, type OpenTradeInput } from '../store/localStore';
+import { getAnalysis, getAutoPaperPlans, getBatchQuotes, reviewJournalWithAI } from '../api';
+import {
+  computePortfolioStats,
+  computeSelfLearningStats,
+  evaluateSymbolDecision,
+  formatPrice,
+  type OpenTradeInput,
+} from '../store/localStore';
+import { SymbolSelfLearnerCard } from './SymbolSelfLearnerCard';
 import type {
   AIReportPayload,
   LocalAISettings,
   LocalPaperPortfolio,
-  SelfLearningStats,
+  SymbolLearnedModel,
   TickData,
 } from '../types';
 
 interface Props {
+  activeSymbol: string;
+  onActiveSymbolChange: (sym: string) => void;
+  symbolModels: Record<string, SymbolLearnedModel>;
+  onModelTrained: (model: SymbolLearnedModel) => void;
   portfolio: LocalPaperPortfolio;
-  selfLearning: SelfLearningStats;
   aiSettings: LocalAISettings;
   onOpenAIModal: () => void;
   onOpenPaperTrade: (params: OpenTradeInput) => void;
@@ -32,9 +44,14 @@ interface Props {
   onSelectSymbol: (sym: string) => void;
 }
 
+const POPULAR_FOCUS_SYMBOLS = ['FPT.VN', 'VCB.VN', 'HPG.VN', 'MWG.VN', 'NVDA', 'AAPL', 'XAUUSD', 'BTCUSD'];
+
 export function PaperTradingLab({
+  activeSymbol,
+  onActiveSymbolChange,
+  symbolModels,
+  onModelTrained,
   portfolio,
-  selfLearning,
   aiSettings,
   onOpenAIModal,
   onOpenPaperTrade,
@@ -43,14 +60,22 @@ export function PaperTradingLab({
   onReset,
   onSelectSymbol,
 }: Props) {
+  const [mode, setMode] = useState<'single' | 'group'>('single');
+  const [symbolInput, setSymbolInput] = useState(activeSymbol);
+  const [entryTf, setEntryTf] = useState('H4');
+  const [trendTf, setTrendTf] = useState('D1');
+
   const [syncing, setSyncing] = useState(false);
   const [autoSync, setAutoSync] = useState(true);
   const [resetBalance, setResetBalance] = useState<number>(portfolio.initialBalance);
+  const [filterOnlyActiveSymbol, setFilterOnlyActiveSymbol] = useState<boolean>(false);
 
-  // AI Auto-Simulate state
+  // Single-symbol live simulation trigger
+  const [singleRunning, setSingleRunning] = useState(false);
+  const [singleStatus, setSingleStatus] = useState('');
+
+  // Group auto-simulate state
   const [autoCategory, setAutoCategory] = useState('vn_stocks');
-  const [autoEntryTf, setAutoEntryTf] = useState('H4');
-  const [autoTrendTf, setAutoTrendTf] = useState('D1');
   const [autoMaxTrades, setAutoMaxTrades] = useState(3);
   const [useSelfLearningFilter, setUseSelfLearningFilter] = useState(true);
   const [autoRunning, setAutoRunning] = useState(false);
@@ -60,7 +85,17 @@ export function PaperTradingLab({
   const [reviewing, setReviewing] = useState(false);
   const [reviewReport, setReviewReport] = useState<AIReportPayload | null>(null);
 
-  const stats = computePortfolioStats(portfolio);
+  useEffect(() => {
+    setSymbolInput(activeSymbol);
+  }, [activeSymbol]);
+
+  const activeModel = symbolModels[activeSymbol.toUpperCase()] ?? null;
+  const stats = useMemo(() => computePortfolioStats(portfolio), [portfolio]);
+  const singleLearning = useMemo(
+    () => computeSelfLearningStats(portfolio, activeSymbol, activeModel),
+    [portfolio, activeSymbol, activeModel]
+  );
+  const globalLearning = useMemo(() => computeSelfLearningStats(portfolio), [portfolio]);
 
   const handleSync = async () => {
     const openSyms = Array.from(
@@ -85,7 +120,71 @@ export function PaperTradingLab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoSync, stats.openCount]);
 
-  const handleAIAutoSimulate = async () => {
+  // Execute a focused single-symbol AI decision trade on live data
+  const handleRunSingleSymbolAITrade = async (forceOpenIfWait = false) => {
+    setSingleRunning(true);
+    setSingleStatus('');
+    try {
+      const res = await getAnalysis({
+        symbol: activeSymbol,
+        entry_tf: entryTf,
+        trend_tf: trendTf,
+        balance: Math.max(stats.equity, 100),
+        risk_pct: activeModel?.learned_rules.recommended_risk_pct ?? 1.5,
+      });
+      if (!res.analysis) {
+        setSingleStatus(`Không tải được dữ liệu phân tích cho ${activeSymbol}.`);
+        return;
+      }
+      const a = res.analysis;
+      const decision = evaluateSymbolDecision(a, activeModel, singleLearning);
+
+      if (decision.action === 'WAIT' && !forceOpenIfWait) {
+        setSingleStatus(
+          `⛔ AI Tự Học khuyên ĐỨNG NGOÀI với ${a.symbol} lúc này: ${decision.reasons.join(' ')}`
+        );
+        return;
+      }
+
+      const dir: 'BUY' | 'SELL' =
+        decision.action === 'APPROVE_BUY'
+          ? 'BUY'
+          : decision.action === 'APPROVE_SELL'
+            ? 'SELL'
+            : a.score >= 0
+              ? 'BUY'
+              : 'SELL';
+
+      onOpenPaperTrade({
+        symbol: a.symbol,
+        direction: dir,
+        entryPrice: decision.suggestedEntry ?? (dir === 'BUY' ? a.tick.ask : a.tick.bid),
+        sl: decision.suggestedSl ?? a.tick.bid * 0.97,
+        tp1: decision.suggestedTp1 ?? a.tick.bid * 1.05,
+        riskPct: decision.recommendedRiskPct,
+        digits: a.tick.digits ?? 2,
+        note: `[AI 1 MÃ • ${entryTf}/${trendTf}] ${decision.badge} • Điểm ${a.score >= 0 ? '+' : ''}${a.score} • ${a.beginner_summary.headline}`,
+        score: a.score,
+        source: 'AI_AUTO',
+        mtfAligned: a.mtf_aligned,
+        counterTrend: a.counter_trend,
+        rsiAtEntry: a.indicators.rsi,
+        htfBias: a.htf.bias,
+      });
+
+      setSingleStatus(
+        `✅ Đã mở lệnh giả lập ${dir} ${a.symbol} theo đúng hồ sơ AI tự học (R:R 1:${decision.tpRr}, rủi ro ${decision.recommendedRiskPct}%). Giá sẽ tự theo dõi live để kiểm chứng ĐÚNG/SAI!`
+      );
+    } catch (err) {
+      setSingleStatus(
+        `⚠️ Lỗi kiểm tra ${activeSymbol}: ${err instanceof Error ? err.message : 'Lỗi mạng'}`
+      );
+    } finally {
+      setSingleRunning(false);
+    }
+  };
+
+  const handleAIAutoSimulateGroup = async () => {
     setAutoRunning(true);
     setAutoStatus('');
     try {
@@ -93,14 +192,14 @@ export function PaperTradingLab({
         .filter((t) => t.status === 'OPEN')
         .map((t) => t.symbol.toUpperCase());
 
-      const minScore = useSelfLearningFilter ? selfLearning.recommendedMinScore : 30;
-      const requireMtf = useSelfLearningFilter ? selfLearning.recommendRequireMtfAligned : false;
-      const riskPct = useSelfLearningFilter ? selfLearning.recommendedRiskPct : 1.5;
+      const minScore = useSelfLearningFilter ? globalLearning.recommendedMinScore : 30;
+      const requireMtf = useSelfLearningFilter ? globalLearning.recommendRequireMtfAligned : false;
+      const riskPct = useSelfLearningFilter ? globalLearning.recommendedRiskPct : 1.5;
 
       const res = await getAutoPaperPlans({
         category: autoCategory,
-        entry_tf: autoEntryTf,
-        trend_tf: autoTrendTf,
+        entry_tf: entryTf,
+        trend_tf: trendTf,
         max_trades: autoMaxTrades,
         min_score: minScore,
         require_mtf_aligned: requireMtf,
@@ -113,7 +212,7 @@ export function PaperTradingLab({
         setAutoStatus(
           `AI đã quét ${res.scanned_count} mã nhưng chưa có mã nào đạt bộ lọc (≥${minScore}đ${
             requireMtf ? ' + đồng pha 2 khung' : ''
-          }). Bạn có thể thử nhóm thị trường khác hoặc tắt bộ lọc nâng cao.`
+          }).`
         );
         return;
       }
@@ -140,9 +239,9 @@ export function PaperTradingLab({
       });
 
       setAutoStatus(
-        `✅ AI đã quét ${res.scanned_count} mã, chọn lọc và tự mở ${res.plans.length} lệnh giả lập tốt nhất (${res.plans
+        `✅ AI đã quét ${res.scanned_count} mã và mở ${res.plans.length} lệnh giả lập (${res.plans
           .map((p) => `${p.symbol} ${p.direction}`)
-          .join(', ')}). Hệ thống sẽ tự theo dõi ĐÚNG/SAI để tự học!`
+          .join(', ')}).`
       );
     } catch (err) {
       setAutoStatus(
@@ -156,9 +255,10 @@ export function PaperTradingLab({
   const handleReviewJournal = async () => {
     setReviewing(true);
     try {
+      const targetLearning = mode === 'single' ? singleLearning : globalLearning;
       const summary =
-        selfLearning.promptSummary ||
-        `Hiện có ${stats.openCount} lệnh đang mở, chưa có lệnh đóng. Tổng tài sản $${stats.equity}, lời/lỗ tạm tính $${stats.floatingPnl}.`;
+        targetLearning.promptSummary ||
+        `Đang theo dõi mã ${activeSymbol}. Hiện có ${stats.openCount} lệnh đang mở, tổng tài sản $${stats.equity}.`;
       const res = await reviewJournalWithAI(summary, aiSettings);
       setReviewReport(res.ai);
     } finally {
@@ -166,19 +266,26 @@ export function PaperTradingLab({
     }
   };
 
+  const displayedTrades = filterOnlyActiveSymbol
+    ? portfolio.trades.filter((t) => t.symbol.toUpperCase() === activeSymbol.toUpperCase())
+    : portfolio.trades;
+
+  const trainedSymbolsList = Object.keys(symbolModels);
+
   return (
     <div className="space-y-6">
-      {/* Portfolio Summary Header */}
+      {/* Header & Portfolio Summary */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="flex items-center gap-2 text-xl font-bold text-white">
               <Briefcase className="h-5 w-5 text-emerald-400" />
-              Sổ Lệnh Giả Lập &amp; Vòng Lặp AI Tự Học (Tiền Ảo)
+              Sổ Lệnh Giả Lập &amp; Phòng Huấn Luyện AI Tự Học
             </h2>
             <p className="mt-1 text-xs text-slate-400">
-              Cho AI tự quét và giả lập mua/bán trên thị trường thật, tự theo dõi dự báo ĐÚNG (chạm
-              TP1) hay SAI (chạm SL) rồi tự rút kinh nghiệm điều chỉnh bộ lọc cho các quyết định sau!
+              Hỗ trợ chuyên sâu cho người chỉ theo dõi <strong>1 mã duy nhất</strong> (tự huấn luyện
+              70% lịch sử → kiểm chứng mù 30% dữ liệu mới → ra quyết định riêng cho mã đó) hoặc quét
+              cả nhóm thị trường.
             </p>
           </div>
 
@@ -250,28 +357,200 @@ export function PaperTradingLab({
             </div>
           </div>
           <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
-            <div className="text-[11px] text-slate-400">Độ chính xác dự báo</div>
-            <div className="mt-1 font-mono text-lg font-bold text-sky-400">
-              {stats.winRate}% ({stats.wins}/{stats.closedCount})
+            <div className="text-[11px] text-slate-400">Đã huấn luyện AI</div>
+            <div className="mt-1 font-mono text-lg font-bold text-purple-300">
+              {trainedSymbolsList.length} mã riêng
             </div>
+          </div>
+        </div>
+
+        {/* Mode Switcher: Single-Symbol Focus vs Multi-Symbol Scanner */}
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 pt-4">
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => setMode('single')}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+                mode === 'single'
+                  ? 'bg-purple-500 text-slate-950'
+                  : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+              }`}
+            >
+              <Target className="h-4 w-4" />
+              Chế độ Tập Trung 1 Mã ({activeSymbol})
+            </button>
+            <button
+              onClick={() => setMode('group')}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+                mode === 'group'
+                  ? 'bg-sky-500 text-slate-950'
+                  : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+              }`}
+            >
+              <Globe className="h-4 w-4" />
+              Chế độ Quét Cả Nhóm Thị Trường
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs">
+            <span className="text-slate-400">Khung:</span>
+            <select
+              value={`${entryTf}|${trendTf}`}
+              onChange={(e) => {
+                const [et, tt] = e.target.value.split('|');
+                setEntryTf(et);
+                setTrendTf(tt);
+              }}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+            >
+              <option value="H4|D1">Cổ phiếu (H4 / D1)</option>
+              <option value="H1|H4">Trung hạn (H1 / H4)</option>
+              <option value="M15|H1">Nhanh (M15 / H1)</option>
+            </select>
           </div>
         </div>
       </div>
 
-      {/* AI Auto-Simulate + AI Self-Learning Engine Grid */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        {/* AI Auto-Simulate Control */}
-        <div className="rounded-2xl border border-sky-500/30 bg-slate-900/85 p-5 lg:col-span-5 space-y-3">
+      {/* MODE 1: SINGLE-SYMBOL FOCUSED AI SELF-LEARNING */}
+      {mode === 'single' && (
+        <div className="space-y-5">
+          {/* Focus Symbol Picker Bar */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-semibold text-slate-400 mr-1">Chọn nhanh 1 mã:</span>
+                {POPULAR_FOCUS_SYMBOLS.map((sym) => {
+                  const trained = Boolean(symbolModels[sym]);
+                  return (
+                    <button
+                      key={sym}
+                      onClick={() => onActiveSymbolChange(sym)}
+                      className={`rounded-lg border px-2.5 py-1 text-xs transition ${
+                        activeSymbol.toUpperCase() === sym
+                          ? 'border-purple-400 bg-purple-500/20 font-bold text-purple-200'
+                          : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      {sym}
+                      {trained && <span className="ml-1 text-[10px] text-emerald-400">✓AI</span>}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (symbolInput.trim()) onActiveSymbolChange(symbolInput.trim().toUpperCase());
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  value={symbolInput}
+                  onChange={(e) => setSymbolInput(e.target.value.toUpperCase())}
+                  placeholder="Nhập mã bất kỳ (vd: SSI.VN)"
+                  className="w-44 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                />
+                <button
+                  type="submit"
+                  className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  Chọn mã
+                </button>
+              </form>
+            </div>
+          </div>
+
+          {/* Full Walk-Forward Per-Symbol Self-Learner Card */}
+          <SymbolSelfLearnerCard
+            symbol={activeSymbol}
+            entryTf={entryTf}
+            trendTf={trendTf}
+            model={activeModel}
+            onModelTrained={onModelTrained}
+          />
+
+          {/* Live Execution & AI Consultant for THAT 1 SYMBOL */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-bold text-white">
+                  <Sparkles className="h-4 w-4 text-emerald-400" />
+                  Áp dụng bộ quy tắc AI vừa học vào giao dịch thực tế trên {activeSymbol}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  Lệnh giả lập riêng trên {activeSymbol}:{' '}
+                  <strong className="text-slate-200">{singleLearning.closedCount} lệnh đã đóng</strong>
+                  {singleLearning.closedCount > 0 && (
+                    <span>
+                      {' '}
+                      • Win Rate <strong className="text-emerald-400">{singleLearning.winRate}%</strong> •
+                      PF <strong>{singleLearning.profitFactor}</strong>
+                    </span>
+                  )}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={() => handleRunSingleSymbolAITrade(false)}
+                  disabled={singleRunning}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                >
+                  {singleRunning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Target className="h-3.5 w-3.5" />}
+                  Kiểm tra &amp; Mở lệnh {activeSymbol} theo AI Tự Học
+                </button>
+
+                <button
+                  onClick={handleReviewJournal}
+                  disabled={reviewing}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-purple-500/40 bg-purple-500/15 px-3.5 py-2 text-xs font-semibold text-purple-200 hover:bg-purple-500/25 disabled:opacity-50"
+                >
+                  {reviewing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Brain className="h-3.5 w-3.5" />}
+                  Nhờ {aiSettings.apiKey ? aiSettings.provider.toUpperCase() : 'AI'} phân tích hồ sơ {activeSymbol}
+                </button>
+
+                <button
+                  onClick={onOpenAIModal}
+                  className="rounded-xl border border-slate-700 px-2.5 py-2 text-xs text-slate-300 hover:bg-slate-800"
+                >
+                  Đổi API Key
+                </button>
+              </div>
+            </div>
+
+            {singleStatus && (
+              <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-200">
+                {singleStatus}
+              </div>
+            )}
+
+            {reviewReport && (
+              <div className="max-h-72 overflow-y-auto rounded-xl border border-purple-500/30 bg-slate-950/90 p-4 text-xs leading-relaxed text-slate-200">
+                <div className="mb-2 flex items-center justify-between border-b border-slate-800 pb-1.5 text-[11px] text-purple-300">
+                  <span>{reviewReport.provider}</span>
+                  <span>{reviewReport.generated_at_vn}</span>
+                </div>
+                {reviewReport.hint && (
+                  <p className="mb-2 rounded bg-amber-500/10 p-2 text-[11px] text-amber-300">
+                    {reviewReport.hint}
+                  </p>
+                )}
+                <div className="whitespace-pre-wrap font-sans">{reviewReport.markdown}</div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* MODE 2: MULTI-SYMBOL GROUP AUTO-SCANNER */}
+      {mode === 'group' && (
+        <div className="rounded-2xl border border-sky-500/30 bg-slate-900/85 p-5 space-y-4">
           <div className="flex items-center gap-2 text-sm font-bold text-sky-300">
             <Bot className="h-5 w-5" />
-            AI Tự Quét Thị Trường &amp; Mở Lệnh Giả Lập
+            AI Quét Cả Nhóm Thị Trường &amp; Mở Lệnh Giả Lập Hàng Loạt
           </div>
-          <p className="text-xs text-slate-400">
-            AI sẽ quét song song cả nhóm mã, chọn ra các tín hiệu có điểm cao nhất, tự đặt Entry / SL
-            / TP1 và ghi nhận kết quả thắng thua để tự học.
-          </p>
 
-          <div className="grid grid-cols-2 gap-2.5 text-xs">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-4 text-xs">
             <label className="text-slate-400">
               Nhóm thị trường
               <select
@@ -282,27 +561,10 @@ export function PaperTradingLab({
                 <option value="vn_stocks">🇻🇳 Cổ phiếu Việt Nam</option>
                 <option value="stocks">🏢 Cổ phiếu Mỹ</option>
                 <option value="all_stocks">🇻🇳+🇺🇸 Cổ phiếu VN &amp; Mỹ</option>
-                <option value="live_247">₿ Crypto &amp; Vàng 24/7 (Chạy 24/7)</option>
+                <option value="live_247">₿ Crypto &amp; Vàng 24/7</option>
                 <option value="commodities">🥇 Vàng &amp; Hàng hóa</option>
                 <option value="forex">💱 Forex</option>
                 <option value="indices">📈 Chỉ số &amp; USD</option>
-              </select>
-            </label>
-
-            <label className="text-slate-400">
-              Khung thời gian
-              <select
-                value={`${autoEntryTf}|${autoTrendTf}`}
-                onChange={(e) => {
-                  const [et, tt] = e.target.value.split('|');
-                  setAutoEntryTf(et);
-                  setAutoTrendTf(tt);
-                }}
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
-              >
-                <option value="H4|D1">Cổ phiếu (H4 / D1)</option>
-                <option value="H1|H4">Trung hạn (H1 / H4)</option>
-                <option value="M15|H1">Nhanh (M15 / H1)</option>
               </select>
             </label>
 
@@ -314,11 +576,11 @@ export function PaperTradingLab({
                 max="6"
                 value={autoMaxTrades}
                 onChange={(e) => setAutoMaxTrades(Math.max(1, Math.min(6, Number(e.target.value) || 3)))}
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
               />
             </label>
 
-            <div className="flex items-end pb-1">
+            <div className="flex items-end pb-2">
               <label className="flex cursor-pointer items-center gap-1.5 text-xs text-emerald-300">
                 <input
                   type="checkbox"
@@ -326,19 +588,21 @@ export function PaperTradingLab({
                   onChange={(e) => setUseSelfLearningFilter(e.target.checked)}
                   className="accent-emerald-500"
                 />
-                Áp dụng bộ lọc AI Tự Học
+                Lọc tự học (≥{globalLearning.recommendedMinScore}đ)
               </label>
             </div>
-          </div>
 
-          <button
-            onClick={handleAIAutoSimulate}
-            disabled={autoRunning}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-2.5 text-xs font-bold text-slate-950 transition hover:bg-sky-400 disabled:opacity-50"
-          >
-            {autoRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            {autoRunning ? 'AI đang quét & phân tích...' : '🤖 AI Tự Quét & Mở Lệnh Giả Lập Ngay'}
-          </button>
+            <div className="flex items-end">
+              <button
+                onClick={handleAIAutoSimulateGroup}
+                disabled={autoRunning}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+              >
+                {autoRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+                Quét &amp; Mở Lệnh Nhóm
+              </button>
+            </div>
+          </div>
 
           {autoStatus && (
             <p className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-200">
@@ -346,108 +610,44 @@ export function PaperTradingLab({
             </p>
           )}
         </div>
+      )}
 
-        {/* AI Self-Learning Dashboard */}
-        <div className="rounded-2xl border border-purple-500/30 bg-slate-900/85 p-5 lg:col-span-7 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-bold text-purple-300">
-              <Brain className="h-5 w-5" />
-              Bộ Não Tự Học &amp; Hiệu Chỉnh Quyết Định AI
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={onOpenAIModal}
-                className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
-              >
-                {aiSettings.apiKey ? `AI: ${aiSettings.provider.toUpperCase()}` : 'Gắn Gemini / Claude'}
-              </button>
-              <button
-                onClick={handleReviewJournal}
-                disabled={reviewing}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-purple-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-purple-400 disabled:opacity-50"
-              >
-                {reviewing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Brain className="h-3.5 w-3.5" />}
-                AI Đánh giá &amp; Rút kinh nghiệm
-              </button>
-            </div>
-          </div>
-
-          {/* Learning Stats Breakdown */}
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-xs">
-            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
-              <div className="text-[10px] text-slate-400">Thuận xu hướng lớn</div>
-              <div className="mt-0.5 font-mono font-bold text-emerald-400">
-                {selfLearning.alignedWinRate !== null
-                  ? `${selfLearning.alignedWinRate}% (${selfLearning.alignedCount})`
-                  : 'Chưa có mẫu'}
-              </div>
-            </div>
-            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
-              <div className="text-[10px] text-slate-400">Ngược / Lệch pha</div>
-              <div className="mt-0.5 font-mono font-bold text-amber-300">
-                {selfLearning.counterWinRate !== null
-                  ? `${selfLearning.counterWinRate}% (${selfLearning.counterCount})`
-                  : 'Chưa có mẫu'}
-              </div>
-            </div>
-            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
-              <div className="text-[10px] text-slate-400">Tín hiệu mạnh (≥50đ)</div>
-              <div className="mt-0.5 font-mono font-bold text-sky-400">
-                {selfLearning.highScoreWinRate !== null
-                  ? `${selfLearning.highScoreWinRate}% (${selfLearning.highScoreCount})`
-                  : 'Chưa có mẫu'}
-              </div>
-            </div>
-            <div className="rounded-xl border border-purple-500/30 bg-purple-500/10 p-2.5">
-              <div className="text-[10px] text-purple-200">Bộ lọc AI tự điều chỉnh</div>
-              <div className="mt-0.5 font-mono font-bold text-purple-300">
-                ≥{selfLearning.recommendedMinScore}đ • {selfLearning.recommendedRiskPct}%
-              </div>
-            </div>
-          </div>
-
-          {/* Auto-extracted Lessons */}
-          <div className="space-y-1.5">
-            {selfLearning.lessons.map((lesson, idx) => (
-              <div
-                key={idx}
-                className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-slate-200"
-              >
-                💡 {lesson}
-              </div>
-            ))}
-          </div>
-
-          {reviewReport && (
-            <div className="max-h-64 overflow-y-auto rounded-xl border border-purple-500/30 bg-slate-950/90 p-3.5 text-xs leading-relaxed text-slate-200">
-              <div className="mb-2 flex items-center justify-between border-b border-slate-800 pb-1.5 text-[11px] text-purple-300">
-                <span>{reviewReport.provider}</span>
-                <span>{reviewReport.generated_at_vn}</span>
-              </div>
-              {reviewReport.hint && (
-                <p className="mb-2 rounded bg-amber-500/10 p-2 text-[11px] text-amber-300">
-                  {reviewReport.hint}
-                </p>
-              )}
-              <div className="whitespace-pre-wrap font-sans">{reviewReport.markdown}</div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Trades Journal Table */}
+      {/* Trades Journal Table with Per-Symbol Filter */}
       <div className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/80">
-        <div className="border-b border-slate-800 px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 py-3.5">
           <h3 className="text-sm font-bold text-white">
-            Nhật ký lệnh giả lập &amp; Kiểm chứng dự báo ({portfolio.trades.length} lệnh)
+            Nhật ký lệnh giả lập ({displayedTrades.length} lệnh)
           </h3>
+          <div className="flex items-center gap-1.5 text-xs">
+            <button
+              onClick={() => setFilterOnlyActiveSymbol(false)}
+              className={`rounded-lg px-2.5 py-1 ${
+                !filterOnlyActiveSymbol
+                  ? 'bg-emerald-500/20 font-semibold text-emerald-300'
+                  : 'bg-slate-800 text-slate-400'
+              }`}
+            >
+              Tất cả mã ({portfolio.trades.length})
+            </button>
+            <button
+              onClick={() => setFilterOnlyActiveSymbol(true)}
+              className={`rounded-lg px-2.5 py-1 ${
+                filterOnlyActiveSymbol
+                  ? 'bg-purple-500/25 font-semibold text-purple-200'
+                  : 'bg-slate-800 text-slate-400'
+              }`}
+            >
+              Chỉ xem {activeSymbol}
+            </button>
+          </div>
         </div>
 
-        {portfolio.trades.length === 0 ? (
+        {displayedTrades.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-400">
-            Chưa có lệnh nào. Bấm{' '}
-            <strong className="text-sky-300">🤖 AI Tự Quét &amp; Mở Lệnh Giả Lập Ngay</strong> ở
-            trên để AI tự chạy thực nghiệm và tự học ngay lập tức!
+            Chưa có lệnh giả lập nào
+            {filterOnlyActiveSymbol ? ` cho mã ${activeSymbol}` : ''}. Hãy bấm{' '}
+            <strong className="text-purple-300">Huấn luyện AI cho {activeSymbol}</strong> rồi bấm{' '}
+            <strong className="text-emerald-300">Kiểm tra &amp; Mở lệnh {activeSymbol}</strong> ở trên!
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -465,7 +665,7 @@ export function PaperTradingLab({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/80">
-                {portfolio.trades.map((tr) => (
+                {displayedTrades.map((tr) => (
                   <tr key={tr.id} className="hover:bg-slate-800/30">
                     <td className="px-4 py-3">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -491,15 +691,10 @@ export function PaperTradingLab({
                               : 'bg-slate-800 text-slate-300'
                           }`}
                         >
-                          {tr.source === 'AI_AUTO' ? 'AI AUTO' : 'TỰ MỞ'}
+                          {tr.source === 'AI_AUTO' ? 'AI' : 'TỰ MỞ'}
                         </span>
                       </div>
-                      <div className="mt-0.5 text-[10px] text-slate-500">
-                        {tr.openedAt}
-                        {tr.mtfAligned !== undefined && (
-                          <span> • {tr.mtfAligned ? 'Đồng pha 2 khung' : 'Lệch pha'}</span>
-                        )}
-                      </div>
+                      <div className="mt-0.5 text-[10px] text-slate-500">{tr.openedAt}</div>
                     </td>
                     <td className="px-4 py-3 font-mono text-slate-200">
                       {formatPrice(tr.entryPrice, tr.digits)}

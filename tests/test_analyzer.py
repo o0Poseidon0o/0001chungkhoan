@@ -266,6 +266,17 @@ def test_fastapi_endpoints():
     assert "beginner_summary" in payload["analysis"]
     assert "chart_meta" in payload["analysis"]
     assert "trendlines" in payload["analysis"]["chart"]
+
+    r_train = client.post(
+        "/api/ai/train-symbol",
+        json={"symbol": "FPT.VN", "entry_tf": "M15", "trend_tf": "H1", "demo": True, "scenario": "uptrend"},
+    )
+    assert r_train.status_code == 200
+    tr_body = r_train.json()
+    assert tr_body["symbol"] == "FPT.VN"
+    assert "learned_rules" in tr_body
+    assert "test_metrics" in tr_body
+    assert len(tr_body["top_candidates"]) >= 1
     assert "markers" in payload["analysis"]["chart"]
     assert "ema_explain" in payload["analysis"]["chart"]
     assert len(payload["analysis"]["chart"]["candles"]) > 200

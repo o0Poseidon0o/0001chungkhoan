@@ -283,8 +283,85 @@ export interface BacktestResponse {
     tone: 'bullish' | 'bearish' | 'neutral';
     insights: string[];
   };
-  equity_curve: Array<{ time: number; value: number }>;
+  equity_curve: Array<{ trade_no: number; time_vn: string; equity: number }>;
   trades: BacktestTrade[];
+}
+
+export interface SymbolModelMetrics {
+  trades: number;
+  wins: number;
+  losses: number;
+  win_rate: number;
+  net_pnl: number;
+  net_pnl_pct: number;
+  profit_factor: number;
+  max_drawdown_pct: number;
+  expectancy_r: number;
+  fitness?: number;
+}
+
+export interface SymbolLearnedRules {
+  min_score: number;
+  tp_rr: number;
+  direction_mode: 'BUY_ONLY' | 'SELL_ONLY' | 'BOTH';
+  require_mtf_aligned: boolean;
+  avoid_rsi_extreme: boolean;
+  recommended_risk_pct: number;
+}
+
+export interface SymbolCandidateRow {
+  rank: number;
+  min_score: number;
+  tp_rr: number;
+  direction_mode: string;
+  require_mtf_aligned: boolean;
+  avoid_rsi_extreme: boolean;
+  train_trades: number;
+  train_win_rate: number;
+  train_pnl_pct: number;
+  train_pf: number;
+  test_trades: number;
+  test_win_rate: number;
+  test_pnl_pct: number;
+  test_pf: number;
+}
+
+export interface SymbolOOSTrade {
+  id: number;
+  direction: 'BUY' | 'SELL';
+  score: number;
+  mtf_aligned: boolean;
+  rsi: number;
+  entry_time_vn: string;
+  exit_time_vn: string;
+  entry: number;
+  sl: number;
+  tp: number;
+  exit_price: number;
+  outcome: 'WIN' | 'LOSS';
+  pnl_r: number;
+  pnl: number;
+}
+
+export interface SymbolLearnedModel {
+  symbol: string;
+  digits: number;
+  entry_tf: string;
+  trend_tf: string;
+  trained_at_vn: string;
+  bars_used: number;
+  candidates_tested: number;
+  train_span_vn: string;
+  test_span_vn: string;
+  verdict: 'VERIFIED_EDGE' | 'MODERATE' | 'NEEDS_CAUTION';
+  verdict_label: string;
+  learned_rules: SymbolLearnedRules;
+  train_metrics: SymbolModelMetrics;
+  test_metrics: SymbolModelMetrics;
+  baseline_test_metrics: SymbolModelMetrics;
+  insights: string[];
+  top_candidates: SymbolCandidateRow[];
+  oos_trades: SymbolOOSTrade[];
 }
 
 export type AIProviderId = 'gemini' | 'claude' | 'openai' | 'groq' | 'deepseek' | 'custom';
