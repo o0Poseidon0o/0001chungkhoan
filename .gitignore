@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/
+
+# Node / Vite frontend
+frontend/node_modules/
+frontend/dist/
+
+# Vercel & env
+.vercel
+.env
+.env.local

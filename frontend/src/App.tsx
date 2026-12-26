@@ -1,0 +1,193 @@
+import { useState } from 'react';
+import {
+  Briefcase,
+  FlaskConical,
+  GraduationCap,
+  LineChart,
+  ShieldCheck,
+} from 'lucide-react';
+import { AcademyHub } from './components/AcademyHub';
+import { BacktestLab } from './components/BacktestLab';
+import { MarketLab } from './components/MarketLab';
+import { PaperTradingLab } from './components/PaperTradingLab';
+import {
+  closePaperTradeManual,
+  computePortfolioStats,
+  loadAISettings,
+  loadCompletedLessons,
+  loadPortfolio,
+  openPaperTrade,
+  resetPortfolio,
+  saveAISettings,
+  saveCompletedLessons,
+  syncPortfolioWithQuotes,
+} from './store/localStore';
+import type { LocalAISettings, LocalPaperPortfolio, TickData } from './types';
+
+type TabId = 'market' | 'academy' | 'paper' | 'backtest';
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<TabId>('market');
+  const [symbol, setSymbol] = useState<string>('FPT.VN');
+  const [portfolio, setPortfolio] = useState<LocalPaperPortfolio>(() => loadPortfolio());
+  const [completedLessons, setCompletedLessons] = useState<string[]>(() => loadCompletedLessons());
+  const [aiSettings, setAiSettings] = useState<LocalAISettings>(() => loadAISettings());
+
+  const stats = computePortfolioStats(portfolio);
+
+  const handleCompleteLesson = (id: string) => {
+    if (completedLessons.includes(id)) return;
+    const next = [...completedLessons, id];
+    setCompletedLessons(next);
+    saveCompletedLessons(next);
+  };
+
+  const handleSaveAISettings = (next: LocalAISettings) => {
+    setAiSettings(next);
+    saveAISettings(next);
+  };
+
+  const handleOpenPaperTrade = (params: Parameters<typeof openPaperTrade>[1]) => {
+    setPortfolio((prev) => openPaperTrade(prev, params));
+  };
+
+  const handleSyncQuotes = (quotes: Record<string, TickData>) => {
+    setPortfolio((prev) => syncPortfolioWithQuotes(prev, quotes));
+  };
+
+  const handleCloseTrade = (id: string) => {
+    setPortfolio((prev) => closePaperTradeManual(prev, id));
+  };
+
+  const handleResetPortfolio = (initialBalance: number) => {
+    setPortfolio(resetPortfolio(initialBalance));
+  };
+
+  const navItems: Array<{ id: TabId; label: string; icon: typeof LineChart; badge?: string }> = [
+    { id: 'market', label: 'Biểu Đồ & AI', icon: LineChart },
+    {
+      id: 'academy',
+      label: 'Học Viện Chứng Khoán',
+      icon: GraduationCap,
+      badge: `${completedLessons.length}/6`,
+    },
+    {
+      id: 'paper',
+      label: 'Giả Lập Tiền Ảo',
+      icon: Briefcase,
+      badge: stats.openCount > 0 ? `${stats.openCount}` : undefined,
+    },
+    { id: 'backtest', label: 'Kiểm Chứng Backtest', icon: FlaskConical },
+  ];
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100">
+      {/* Top Navbar */}
+      <header className="sticky top-0 z-40 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-md">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-400 to-sky-500 font-black text-slate-950 shadow-lg shadow-emerald-500/20">
+              SS
+            </div>
+            <div>
+              <h1 className="text-sm font-bold tracking-tight text-white sm:text-base">
+                StockSense Academy
+              </h1>
+              <p className="text-[11px] text-slate-400">
+                Học & Thực Hành Chứng Khoán Thông Minh (VN • Mỹ • Đa thị trường)
+              </p>
+            </div>
+          </div>
+
+          <nav className="flex flex-wrap items-center gap-1">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setActiveTab(item.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium transition ${
+                    active
+                      ? 'bg-emerald-500 text-slate-950 font-bold shadow-sm'
+                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  <span>{item.label}</span>
+                  {item.badge && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                        active ? 'bg-slate-950/20 text-slate-950' : 'bg-slate-800 text-emerald-300'
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="mx-auto max-w-7xl px-4 py-6">
+        {activeTab === 'market' && (
+          <MarketLab
+            symbol={symbol}
+            onSymbolChange={setSymbol}
+            aiSettings={aiSettings}
+            onSaveAISettings={handleSaveAISettings}
+            onOpenPaperTrade={handleOpenPaperTrade}
+          />
+        )}
+
+        {activeTab === 'academy' && (
+          <AcademyHub
+            completedIds={completedLessons}
+            onCompleteLesson={handleCompleteLesson}
+            onPracticeSymbol={(sym) => {
+              setSymbol(sym);
+              setActiveTab('market');
+            }}
+          />
+        )}
+
+        {activeTab === 'paper' && (
+          <PaperTradingLab
+            portfolio={portfolio}
+            onSyncQuotes={handleSyncQuotes}
+            onCloseTrade={handleCloseTrade}
+            onReset={handleResetPortfolio}
+            onSelectSymbol={(sym) => {
+              setSymbol(sym);
+              setActiveTab('market');
+            }}
+          />
+        )}
+
+        {activeTab === 'backtest' && <BacktestLab defaultSymbol={symbol} />}
+      </main>
+
+      {/* Educational Disclaimer Footer */}
+      <footer className="mt-10 border-t border-slate-800/80 bg-slate-950 py-5">
+        <div className="mx-auto flex max-w-7xl flex-col items-start justify-between gap-2 px-4 text-xs text-slate-400 sm:flex-row sm:items-center">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
+            <span>
+              <strong>Lưu ý giáo dục:</strong> StockSense Academy cung cấp công cụ học phân tích kỹ
+              thuật, quản trị vốn và mô phỏng tiền ảo — <em>không phải</em> khuyến nghị mua/bán hay
+              tư vấn đầu tư tài chính.
+            </span>
+          </div>
+          <span className="shrink-0 text-[11px] text-slate-500">
+            React TypeScript + Python FastAPI • Deploy on Vercel
+          </span>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+export default App;
