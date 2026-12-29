@@ -794,6 +794,19 @@ def _vn_market_state(last_bar_ts: int, now_ts: int) -> str:
     return "BREAK" if 690 <= minutes < 780 else "REGULAR"
 
 
+def _vn_next_open(state: str, now_ts: int) -> Optional[int]:
+    """Next HOSE opening by weekday (public holidays are not known here)."""
+    if state == "REGULAR":
+        return None
+    now = dt.datetime.fromtimestamp(now_ts, dt.timezone(dt.timedelta(hours=7)))
+    if state == "BREAK":
+        return int(now.replace(hour=13, minute=0, second=0, microsecond=0).timestamp())
+    day = now.replace(hour=9, minute=0, second=0, microsecond=0)
+    while day <= now or day.weekday() >= 5:
+        day += dt.timedelta(days=1)
+    return int(day.timestamp())
+
+
 BINANCE_BASES = (
     "https://data-api.binance.vision",
     "https://api.binance.com",
@@ -885,12 +898,14 @@ class PublicMarketFeed:
         ext = meta.get("fulldayPrice")
         change = meta.get("regularMarketChangePercent")
         lag = now_ts - ts
+        opens_at = int(((meta.get("currentTradingPeriod") or {}).get("regular") or {}).get("start") or 0)
         return {
             "price": price,
             "time": ts,
             "market_state": state,
             "ext_price": float(ext) if ext and state != "REGULAR" and meta.get("hasPrePostMarketData") else None,
             "change_pct": round(float(change), 2) if change is not None else None,
+            "next_open": opens_at if state != "REGULAR" and opens_at > now_ts else None,
             # CME/ICE futures and indices are ~10 minutes late on the free feed
             "delay_min": round(lag / 60) if state == "REGULAR" and 300 <= lag <= QUOTE_STALE_AFTER else 0,
         }
@@ -1307,6 +1322,7 @@ class PublicMarketFeed:
                 basis_offset = 0.0
                 tick_ts = last_bar_ts
                 extra["market_state"] = _vn_market_state(last_bar_ts, now_ts)
+                extra["next_open"] = _vn_next_open(extra["market_state"], now_ts)
                 market_closed = extra["market_state"] == "CLOSED"
                 provider_label = f"DNSE Real-Time ({yf_sym.replace('.VN', '')} • HOSE/VN)"
             elif yq is not None:
@@ -1314,7 +1330,7 @@ class PublicMarketFeed:
                 ask = round(yq["price"] + point * 5, digits)
                 basis_offset = 0.0
                 tick_ts = yq["time"]
-                extra = {k: yq[k] for k in ("market_state", "ext_price", "change_pct", "delay_min")}
+                extra = {k: yq[k] for k in ("market_state", "ext_price", "change_pct", "delay_min", "next_open")}
                 market_closed = yq["market_state"] != "REGULAR"
                 provider_label = f"Yahoo Finance ({yf_sym})"
             else:
@@ -1417,6 +1433,8 @@ class PublicMarketFeed:
             try:
                 vn_df = self._fetch_dnse_vn_candles(vn_code, "M1", count=5)
                 last_close = round(float(vn_df["close"].iloc[-1]), 0)
+                vn_now = int(time.time())
+                vn_state = _vn_market_state(int(vn_df["time"].iloc[-1]), vn_now)
                 return {
                     "symbol": spec["name"],
                     "bid": last_close,
@@ -1426,7 +1444,8 @@ class PublicMarketFeed:
                     "digits": 0,
                     "point": 1.0,
                     "time": int(vn_df["time"].iloc[-1]),
-                    "market_state": _vn_market_state(int(vn_df["time"].iloc[-1]), int(time.time())),
+                    "market_state": vn_state,
+                    "next_open": _vn_next_open(vn_state, vn_now),
                     "tick_value": float(spec["tick_value"]),
                     "tick_size": float(spec["tick_size"]),
                     "ws_binance_symbol": None,
@@ -1458,6 +1477,7 @@ class PublicMarketFeed:
             "ext_price": yq.get("ext_price"),
             "change_pct": yq.get("change_pct"),
             "delay_min": yq.get("delay_min", 0),
+            "next_open": yq.get("next_open"),
         }
 
     def list_categories(self) -> List[Dict[str, str]]:

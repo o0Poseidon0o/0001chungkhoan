@@ -21,3 +21,9 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #475569;
 }
+
+/* Beginner view: brief colour flash when the live price moves */
+@keyframes price-up { from { color: #34d399; } }
+@keyframes price-down { from { color: #fb7185; } }
+.price-up { animation: price-up 1.6s ease-out; }
+.price-down { animation: price-down 1.6s ease-out; }

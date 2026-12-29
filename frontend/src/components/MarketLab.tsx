@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { askAIAnalysis, getAnalysis, getLiveTick, getSymbols, scanCategory } from '../api';
 import { CandlestickChart } from './CandlestickChart';
-import { SimpleMarketView } from './SimpleMarketView';
+import { SimpleMarketView, type ChartSpan } from './SimpleMarketView';
 import { SymbolSelfLearnerCard } from './SymbolSelfLearnerCard';
 import {
   evaluateSymbolDecision,
@@ -27,6 +27,7 @@ import {
 } from '../store/localStore';
 import type {
   AIResponse,
+  AnalysisData,
   AnalysisResponse,
   LocalAISettings,
   MarketCategory,
@@ -138,6 +139,10 @@ export function MarketLab({
   // Scanner state
   const [scanning, setScanning] = useState<boolean>(false);
   const [scanItems, setScanItems] = useState<ScanItem[] | null>(null);
+  // Beginner chart: 5-minute candles, where live moves are big enough to see
+  const [chartSpan, setChartSpan] = useState<ChartSpan>('today');
+  const [todayAnalysis, setTodayAnalysis] = useState<AnalysisData | null>(null);
+  const [todayFailed, setTodayFailed] = useState<boolean>(false);
   const [boughtSymbol, setBoughtSymbol] = useState<string>('');
   const [tradeToast, setTradeToast] = useState<string>('');
 
@@ -253,6 +258,37 @@ export function MarketLab({
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoLive, demoMode, hasAnalysis, marketState, symbol, entryTf, trendTf, riskPct]);
+
+  const wantToday = simple && chartSpan === 'today';
+  const refreshToday = wantToday && (!marketState || marketState === 'REGULAR');
+  useEffect(() => {
+    if (!wantToday) return;
+    let cancelled = false;
+    const load = async () => {
+      if (document.hidden) return;
+      try {
+        const res = await getAnalysis({
+          symbol,
+          entry_tf: 'M5',
+          trend_tf: 'M15',
+          balance,
+          risk_pct: 1.5,
+        });
+        if (cancelled) return;
+        setTodayAnalysis(res.analysis);
+        setTodayFailed(!res.analysis);
+      } catch {
+        if (!cancelled) setTodayFailed(true);
+      }
+    };
+    setTodayFailed(false);
+    load();
+    const timer = refreshToday ? window.setInterval(load, 60000) : undefined;
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [wantToday, refreshToday, symbol, balance]);
 
   const handleRunAI = async (customQ?: string) => {
     setAiLoading(true);
@@ -385,6 +421,12 @@ export function MarketLab({
         analysis={analysis}
         tick={shownTick}
         chartTick={chartTick}
+        chartSpan={chartSpan}
+        onChartSpanChange={setChartSpan}
+        todayAnalysis={todayAnalysis?.symbol === analysis?.symbol ? todayAnalysis : null}
+        todayFailed={todayFailed}
+        direction={liveDirection}
+        nextOpen={shownTick?.next_open ? formatVnTime(shownTick.next_open).replace(/:\d{2}(?=\s|$)/, '') : ''}
         loading={loading}
         error={error}
         liveFailed={liveFailed}

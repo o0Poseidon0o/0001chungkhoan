@@ -67,6 +67,7 @@ export interface TickData {
   ext_price?: number | null;
   change_pct?: number | null;
   delay_min?: number;
+  next_open?: number | null;
 }
 
 export interface SRLevel {

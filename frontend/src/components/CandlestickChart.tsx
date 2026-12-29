@@ -5,7 +5,6 @@ import {
   LineStyle,
   type IChartApi,
   type ISeriesApi,
-  type LogicalRange,
   type SeriesMarker,
   TickMarkType,
   type Time,
@@ -75,7 +74,7 @@ export function CandlestickChart({
   const macdRef = useRef<HTMLDivElement | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const liveCandleRef = useRef<CandlePoint | null>(null);
-  const savedViewRef = useRef<{ key: string; range: LogicalRange | null }>({ key: '', range: null });
+  const savedViewRef = useRef<{ key: string; range: { from: number; to: number } | null }>({ key: '', range: null });
 
   useEffect(() => {
     const el = mainRef.current;
@@ -235,11 +234,16 @@ export function CandlestickChart({
 
     // Background refreshes rebuild the chart: keep the user's zoom/scroll for the same symbol
     const viewKey = `${analysis.symbol}|${analysis.entry_tf}|${simple}`;
-    if (savedViewRef.current.key === viewKey && savedViewRef.current.range) {
-      chart.timeScale().setVisibleLogicalRange(savedViewRef.current.range);
+    const savedView = savedViewRef.current;
+    if (savedView.key === viewKey && savedView.range) {
+      // Stored relative to the newest candle, so the view follows new candles
+      chart.timeScale().setVisibleLogicalRange({
+        from: savedView.range.from + candles.length,
+        to: savedView.range.to + candles.length,
+      });
     } else if (simple) {
       // Recent candles only, large enough to read
-      chart.timeScale().setVisibleLogicalRange({ from: candles.length - 90, to: candles.length + 3 });
+      chart.timeScale().setVisibleLogicalRange({ from: candles.length - (analysis.entry_tf === 'M5' ? 60 : 90), to: candles.length + 3 });
     } else {
       chart.timeScale().fitContent();
     }
@@ -250,20 +254,35 @@ export function CandlestickChart({
     window.addEventListener('resize', handleResize);
     return () => {
       window.removeEventListener('resize', handleResize);
-      savedViewRef.current = { key: viewKey, range: chart.timeScale().getVisibleLogicalRange() };
+      const range = chart.timeScale().getVisibleLogicalRange();
+      savedViewRef.current = {
+        key: viewKey,
+        range: range && {
+          from: range.from - candles.length,
+          to: range.to - candles.length,
+        },
+      };
       candleSeriesRef.current = null;
       chart.remove();
     };
   }, [analysis, simple, showEmas, showLevels, showTrendlines, showMarkers]);
 
-  // Move the newest candle with every live tick (new bars arrive with the next analysis refresh)
+  // Move the newest candle with every live tick, starting a new one when its time is up
   useEffect(() => {
     const series = candleSeriesRef.current;
     const candle = liveCandleRef.current;
     if (!series || !candle || !liveTick?.time) return;
     if (liveTick.market_state && liveTick.market_state !== 'REGULAR') return;
     const barSeconds = TF_SECONDS[analysis.entry_tf] ?? 900;
-    if (liveTick.time < candle.time || liveTick.time >= candle.time + barSeconds) return;
+    if (liveTick.time < candle.time) return;
+    const barsAhead = Math.floor((liveTick.time - candle.time) / barSeconds);
+    if (barsAhead > 0) {
+      // Some feeds only send finished candles; the next refresh replaces this with real data
+      candle.time += barsAhead * barSeconds;
+      candle.open = candle.close;
+      candle.high = candle.open;
+      candle.low = candle.open;
+    }
     candle.close = liveTick.bid;
     candle.high = Math.max(candle.high, liveTick.bid);
     candle.low = Math.min(candle.low, liveTick.bid);
@@ -360,7 +379,8 @@ export function CandlestickChart({
     return (
       <div className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900">
         <p className="px-4 py-3 text-sm text-slate-300">
-          Mỗi cột là giá trong 4 giờ. <span className="text-emerald-300">Xanh là tăng</span>,{' '}
+          Mỗi cột là giá trong {analysis.entry_tf === 'M5' ? '5 phút' : '4 giờ'}.{' '}
+          <span className="text-emerald-300">Xanh là tăng</span>,{' '}
           <span className="text-rose-300">đỏ là giảm</span>.
         </p>
         <div ref={mainRef} className="w-full" />

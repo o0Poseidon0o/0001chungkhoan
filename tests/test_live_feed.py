@@ -144,3 +144,15 @@ def test_endpoints_share_responses_and_protect_settings(monkeypatch):
 
     monkeypatch.setenv("VERCEL", "1")
     assert client.post("/api/ai/settings", json={"provider": "gemini"}).status_code == 403
+
+
+def test_next_open_is_reported_while_closed(monkeypatch):
+    feed, _, _ = _feed(monkeypatch, _meta(traded_at=OPEN_TS - 63000), now=OPEN_TS - 3600)
+    assert feed.get_live_tick("NVDA")["next_open"] == OPEN_TS
+
+    tz = dt.timezone(dt.timedelta(hours=7))
+    at = lambda day, h, m=0: int(dt.datetime(2026, 12, day, h, m, tzinfo=tz).timestamp())
+    assert pf._vn_next_open("REGULAR", at(29, 10)) is None
+    assert pf._vn_next_open("BREAK", at(29, 12)) == at(29, 13)
+    assert pf._vn_next_open("CLOSED", at(29, 8)) == at(29, 9)
+    assert pf._vn_next_open("CLOSED", at(25, 16)) == at(28, 9)  # Friday evening -> Monday

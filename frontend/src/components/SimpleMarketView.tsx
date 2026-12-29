@@ -4,6 +4,8 @@ import { CandlestickChart } from './CandlestickChart';
 import { formatPrice } from '../store/localStore';
 import type { AnalysisData, MarketCategory, MarketState, SymbolItem, TickData } from '../types';
 
+export type ChartSpan = 'today' | 'weeks';
+
 export interface PracticeOrder {
   entry: number;
   sl: number;
@@ -22,6 +24,14 @@ interface Props {
   analysis: AnalysisData | null | undefined;
   tick: TickData | null | undefined;
   chartTick: TickData | null;
+  chartSpan: ChartSpan;
+  onChartSpanChange: (span: ChartSpan) => void;
+  /** 5-minute candles; null while loading */
+  todayAnalysis: AnalysisData | null;
+  todayFailed: boolean;
+  direction: 'up' | 'down' | 'flat';
+  /** Vietnam time of the next opening, or '' when unknown */
+  nextOpen: string;
   loading: boolean;
   error: string;
   liveFailed: boolean;
@@ -43,7 +53,7 @@ const STATE_TEXT: Record<MarketState, string> = {
   PRE: '🟡 Chưa mở cửa',
   POST: '🟡 Đã hết giờ chính',
   BREAK: '🟡 Đang nghỉ trưa',
-  CLOSED: '🔴 Đang đóng cửa, giá đứng yên là bình thường',
+  CLOSED: '🔴 Đang đóng cửa',
 };
 
 const normalize = (s: string) =>
@@ -147,6 +157,8 @@ export function SimpleMarketView(p: Props) {
 
   const result = a ? conclude(a, p.buyApproved) : null;
   const change = tick?.change_pct;
+  const paused = Boolean(tick?.market_state && tick.market_state !== 'REGULAR');
+  const chartAnalysis = p.chartSpan === 'today' && !p.todayFailed ? p.todayAnalysis : a;
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
@@ -243,7 +255,12 @@ export function SimpleMarketView(p: Props) {
                   <div className="text-sm text-slate-300">
                     {info ? `${info.short} (${a.symbol})` : a.symbol}
                   </div>
-                  <div className="mt-1 text-3xl font-bold text-white">{money(tick?.bid)}</div>
+                  <div className="mt-1 text-3xl font-bold text-white">
+                    {/* A new key replays the flash each time the price changes */}
+                    <span key={tick?.bid} className={p.direction === 'flat' ? '' : `price-${p.direction}`}>
+                      {money(tick?.bid)}
+                    </span>
+                  </div>
                   {change != null && (
                     <div className={`mt-1 text-sm ${change >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
                       {change >= 0 ? 'Tăng' : 'Giảm'} {Math.abs(change).toFixed(2)}% trong phiên
@@ -288,16 +305,55 @@ export function SimpleMarketView(p: Props) {
               ))}
             </div>
 
-            <CandlestickChart
-              simple
-              analysis={a}
-              liveTick={p.chartTick}
-              showEmas={false}
-              showLevels
-              showTrendlines={false}
-              showMarkers={false}
-              showSubCharts={false}
-            />
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <h3 className="text-base font-semibold text-white">Biểu đồ giá</h3>
+              <div role="group" aria-label="Khoảng thời gian" className="flex rounded-xl border border-slate-700 p-0.5 text-sm">
+                {(['today', 'weeks'] as const).map((span) => (
+                  <button
+                    key={span}
+                    aria-pressed={p.chartSpan === span}
+                    onClick={() => p.onChartSpanChange(span)}
+                    className={`rounded-lg px-3 py-1.5 font-medium ${
+                      p.chartSpan === span ? 'bg-slate-700 text-white' : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {span === 'today' ? 'Vài giờ qua' : 'Vài tuần qua'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {paused && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-100">
+                <p>
+                  Biểu đồ đang đứng yên vì thị trường này chưa giao dịch.
+                  {p.nextOpen && ` Mở cửa lúc ${p.nextOpen} (giờ VN), trừ ngày lễ.`}
+                </p>
+                <button
+                  onClick={() => p.onSymbolChange('BTCUSD')}
+                  className="rounded-lg bg-slate-800 px-3 py-2 font-medium text-white hover:bg-slate-700"
+                >
+                  Xem Bitcoin, chạy 24/7
+                </button>
+              </div>
+            )}
+
+            {chartAnalysis ? (
+              <CandlestickChart
+                simple
+                analysis={chartAnalysis}
+                liveTick={p.chartTick}
+                showEmas={false}
+                showLevels={chartAnalysis === a}
+                showTrendlines={false}
+                showMarkers={false}
+                showSubCharts={false}
+              />
+            ) : (
+              <div className="flex h-[392px] items-center justify-center gap-2 rounded-2xl border border-slate-800 bg-slate-900 text-sm text-slate-300">
+                <Loader2 className="h-4 w-4 animate-spin text-emerald-400" /> Đang tải biểu đồ...
+              </div>
+            )}
           </section>
 
           {/* Step 3 */}
