@@ -50,6 +50,8 @@ const vnTickMark = (time: Time, type: TickMarkType) => {
 
 interface Props {
   analysis: AnalysisData;
+  /** Beginner view: candles and two price zones only */
+  simple?: boolean;
   liveTick?: TickData | null;
   showEmas: boolean;
   showLevels: boolean;
@@ -60,6 +62,7 @@ interface Props {
 
 export function CandlestickChart({
   analysis,
+  simple = false,
   liveTick,
   showEmas,
   showLevels,
@@ -88,7 +91,7 @@ export function CandlestickChart({
         horzLines: { color: '#1e293b' },
       },
       width: el.clientWidth,
-      height: 430,
+      height: simple ? 340 : 430,
       crosshair: { mode: 0 },
       rightPriceScale: { borderColor: '#334155' },
       localization: VN_LOCALIZATION,
@@ -169,30 +172,30 @@ export function CandlestickChart({
     }
 
     if (showLevels) {
-      analysis.support_resistance.supports.slice(0, 2).forEach((s, idx) => {
+      analysis.support_resistance.supports.slice(0, simple ? 1 : 2).forEach((s, idx) => {
         candleSeries.createPriceLine({
           price: s.price,
           color: '#10b981',
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
-          title: `Hỗ trợ ${idx + 1}`,
+          title: simple ? 'Hay bật lên' : `Hỗ trợ ${idx + 1}`,
         });
       });
 
-      analysis.support_resistance.resistances.slice(0, 2).forEach((r, idx) => {
+      analysis.support_resistance.resistances.slice(0, simple ? 1 : 2).forEach((r, idx) => {
         candleSeries.createPriceLine({
           price: r.price,
           color: '#f43f5e',
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
-          title: `Kháng cự ${idx + 1}`,
+          title: simple ? 'Hay chững lại' : `Kháng cự ${idx + 1}`,
         });
       });
 
       const plan = analysis.trade_plan;
-      if (plan.active && plan.entry && plan.sl && plan.tp1) {
+      if (!simple && plan.active && plan.entry && plan.sl && plan.tp1) {
         candleSeries.createPriceLine({
           price: plan.entry,
           color: '#38bdf8',
@@ -231,9 +234,12 @@ export function CandlestickChart({
     }
 
     // Background refreshes rebuild the chart: keep the user's zoom/scroll for the same symbol
-    const viewKey = `${analysis.symbol}|${analysis.entry_tf}`;
+    const viewKey = `${analysis.symbol}|${analysis.entry_tf}|${simple}`;
     if (savedViewRef.current.key === viewKey && savedViewRef.current.range) {
       chart.timeScale().setVisibleLogicalRange(savedViewRef.current.range);
+    } else if (simple) {
+      // Recent candles only, large enough to read
+      chart.timeScale().setVisibleLogicalRange({ from: candles.length - 90, to: candles.length + 3 });
     } else {
       chart.timeScale().fitContent();
     }
@@ -248,7 +254,7 @@ export function CandlestickChart({
       candleSeriesRef.current = null;
       chart.remove();
     };
-  }, [analysis, showEmas, showLevels, showTrendlines, showMarkers]);
+  }, [analysis, simple, showEmas, showLevels, showTrendlines, showMarkers]);
 
   // Move the newest candle with every live tick (new bars arrive with the next analysis refresh)
   useEffect(() => {
@@ -262,7 +268,7 @@ export function CandlestickChart({
     candle.high = Math.max(candle.high, liveTick.bid);
     candle.low = Math.min(candle.low, liveTick.bid);
     series.update({ ...candle, time: candle.time as UTCTimestamp });
-  }, [liveTick, analysis, showEmas, showLevels, showTrendlines, showMarkers]);
+  }, [liveTick, analysis, simple, showEmas, showLevels, showTrendlines, showMarkers]);
 
   // Sub-charts: RSI (14) and MACD Histogram
   useEffect(() => {
@@ -349,6 +355,18 @@ export function CandlestickChart({
   const { ema20, ema50, ema200, rsi, macd_hist, dist_ema20_atr } = analysis.indicators;
   const sup1 = analysis.support_resistance.supports[0];
   const res1 = analysis.support_resistance.resistances[0];
+
+  if (simple) {
+    return (
+      <div className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900">
+        <p className="px-4 py-3 text-sm text-slate-300">
+          Mỗi cột là giá trong 4 giờ. <span className="text-emerald-300">Xanh là tăng</span>,{' '}
+          <span className="text-rose-300">đỏ là giảm</span>.
+        </p>
+        <div ref={mainRef} className="w-full" />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-3">

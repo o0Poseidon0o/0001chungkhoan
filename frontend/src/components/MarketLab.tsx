@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { askAIAnalysis, getAnalysis, getLiveTick, getSymbols, scanCategory } from '../api';
 import { CandlestickChart } from './CandlestickChart';
+import { SimpleMarketView } from './SimpleMarketView';
 import { SymbolSelfLearnerCard } from './SymbolSelfLearnerCard';
 import {
   evaluateSymbolDecision,
@@ -38,6 +39,9 @@ import type {
 } from '../types';
 
 interface Props {
+  simple: boolean;
+  equity: number;
+  onGoToPaper: () => void;
   symbol: string;
   onSymbolChange: (sym: string) => void;
   aiSettings: LocalAISettings;
@@ -84,6 +88,9 @@ const QUICK_AI_QUESTIONS = [
 ];
 
 export function MarketLab({
+  simple,
+  equity,
+  onGoToPaper,
   symbol,
   onSymbolChange,
   aiSettings,
@@ -131,6 +138,7 @@ export function MarketLab({
   // Scanner state
   const [scanning, setScanning] = useState<boolean>(false);
   const [scanItems, setScanItems] = useState<ScanItem[] | null>(null);
+  const [boughtSymbol, setBoughtSymbol] = useState<string>('');
   const [tradeToast, setTradeToast] = useState<string>('');
 
   useEffect(() => {
@@ -143,6 +151,21 @@ export function MarketLab({
   }, []);
 
   // silent = background refresh: keeps the current chart on screen and ignores failures
+  // Keep the group in step with a symbol chosen elsewhere (search, paper trades, lessons)
+  useEffect(() => {
+    const found = allSymbols.find((s) => s.name === symbol.toUpperCase());
+    if (found) setActiveCategory(found.category);
+  }, [symbol, allSymbols]);
+
+  // The beginner view always reads real prices on the calm H4 / D1 timeframes
+  useEffect(() => {
+    if (!simple) return;
+    setEntryTf('H4');
+    setTrendTf('D1');
+    setDemoMode(false);
+    setAutoLive(true);
+  }, [simple]);
+
   const loadAnalysis = async (
     sym = symbol,
     etf = entryTf,
@@ -266,8 +289,8 @@ export function MarketLab({
     }
   };
 
-  const handleQuickPaperTrade = (dir: 'BUY' | 'SELL', useLearnedParams = false) => {
-    if (!data?.analysis) return;
+  const buildPaperOrder = (dir: 'BUY' | 'SELL', useLearnedParams = false) => {
+    if (!data?.analysis) return null;
     const a = data.analysis;
     const digits = a.tick.digits ?? 2;
     const priceNow = chartTick ?? a.tick;
@@ -295,6 +318,14 @@ export function MarketLab({
       : Number(
           (dir === 'BUY' ? entry + slDist * rr : Math.max(entry - slDist * rr, 0.01)).toFixed(digits)
         );
+
+    return { a, digits, entry, sl, tp1, rr, chosenRisk };
+  };
+
+  const handleQuickPaperTrade = (dir: 'BUY' | 'SELL', useLearnedParams = false) => {
+    const order = buildPaperOrder(dir, useLearnedParams);
+    if (!order) return;
+    const { a, digits, entry, sl, tp1, rr, chosenRisk } = order;
 
     onOpenPaperTrade({
       symbol: a.symbol,
@@ -339,6 +370,46 @@ export function MarketLab({
   const aiDecision = analysis
     ? evaluateSymbolDecision(analysis, symbolModel, selfLearning)
     : null;
+
+  if (simple) {
+    const order = buildPaperOrder('BUY');
+    const lossUsd = order ? Math.max(10, (equity * order.chosenRisk) / 100) : 0;
+    return (
+      <SimpleMarketView
+        symbol={symbol}
+        categories={categories}
+        symbols={allSymbols}
+        activeCategory={activeCategory}
+        onCategoryChange={setActiveCategory}
+        onSymbolChange={onSymbolChange}
+        analysis={analysis}
+        tick={shownTick}
+        chartTick={chartTick}
+        loading={loading}
+        error={error}
+        liveFailed={liveFailed}
+        onRetry={() => loadAnalysis()}
+        buyApproved={aiDecision?.action === 'APPROVE_BUY'}
+        order={
+          order && {
+            entry: order.entry,
+            sl: order.sl,
+            tp1: order.tp1,
+            lossUsd,
+            gainUsd: (lossUsd * Math.abs(order.tp1 - order.entry)) / Math.abs(order.entry - order.sl),
+          }
+        }
+        equity={equity}
+        onPracticeBuy={() => {
+          handleQuickPaperTrade('BUY');
+          setBoughtSymbol(symbol);
+        }}
+        bought={boughtSymbol === symbol}
+        onGoToPaper={onGoToPaper}
+        updatedAt={formatVnTime(shownTick?.time)}
+      />
+    );
+  }
 
   return (
     <div className="space-y-5">

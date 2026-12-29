@@ -20,6 +20,7 @@ import {
   formatPrice,
   type OpenTradeInput,
 } from '../store/localStore';
+import { SimplePaperView } from './SimplePaperView';
 import { SymbolSelfLearnerCard } from './SymbolSelfLearnerCard';
 import type {
   AIReportPayload,
@@ -30,6 +31,8 @@ import type {
 } from '../types';
 
 interface Props {
+  simple: boolean;
+  onGoToMarket: () => void;
   activeSymbol: string;
   onActiveSymbolChange: (sym: string) => void;
   symbolModels: Record<string, SymbolLearnedModel>;
@@ -47,6 +50,8 @@ interface Props {
 const POPULAR_FOCUS_SYMBOLS = ['FPT.VN', 'VCB.VN', 'HPG.VN', 'MWG.VN', 'NVDA', 'AAPL', 'XAUUSD', 'BTCUSD'];
 
 export function PaperTradingLab({
+  simple,
+  onGoToMarket,
   activeSymbol,
   onActiveSymbolChange,
   symbolModels,
@@ -271,6 +276,20 @@ export function PaperTradingLab({
     : portfolio.trades;
 
   const trainedSymbolsList = Object.keys(symbolModels);
+
+  if (simple) {
+    return (
+      <SimplePaperView
+        portfolio={portfolio}
+        stats={stats}
+        syncing={syncing}
+        onSync={handleSync}
+        onCloseTrade={onCloseTrade}
+        onSelectSymbol={onSelectSymbol}
+        onGoToMarket={onGoToMarket}
+      />
+    );
+  }
 
   return (
     <div className="space-y-6">

@@ -13,6 +13,26 @@ const LESSON_KEY = 'stocksense_completed_lessons_v1';
 const AI_KEY = 'stocksense_ai_settings_v1';
 const SYMBOL_MODELS_KEY = 'stocksense_symbol_models_v1';
 
+const VIEW_MODE_KEY = 'stocksense_view_mode_v1';
+
+export type ViewMode = 'simple' | 'pro';
+
+export function loadViewMode(): ViewMode {
+  try {
+    return localStorage.getItem(VIEW_MODE_KEY) === 'pro' ? 'pro' : 'simple';
+  } catch {
+    return 'simple';
+  }
+}
+
+export function saveViewMode(mode: ViewMode): void {
+  try {
+    localStorage.setItem(VIEW_MODE_KEY, mode);
+  } catch {
+    // ignore
+  }
+}
+
 export const DEFAULT_PORTFOLIO: LocalPaperPortfolio = {
   initialBalance: 10000,
   cashBalance: 10000,

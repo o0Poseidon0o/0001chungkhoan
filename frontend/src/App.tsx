@@ -20,13 +20,16 @@ import {
   loadCompletedLessons,
   loadPortfolio,
   loadSymbolModels,
+  loadViewMode,
   openPaperTrade,
   resetPortfolio,
   saveAISettings,
   saveCompletedLessons,
   saveSymbolModel,
+  saveViewMode,
   syncPortfolioWithQuotes,
   type OpenTradeInput,
+  type ViewMode,
 } from './store/localStore';
 import type {
   LocalAISettings,
@@ -46,6 +49,8 @@ export function App() {
   const [symbolModels, setSymbolModels] = useState<Record<string, SymbolLearnedModel>>(() =>
     loadSymbolModels()
   );
+  const [viewMode, setViewMode] = useState<ViewMode>(() => loadViewMode());
+  const simple = viewMode === 'simple';
   const [showAIModal, setShowAIModal] = useState<boolean>(false);
 
   const activeSymbolModel = symbolModels[symbol.toUpperCase()] ?? null;
@@ -54,6 +59,12 @@ export function App() {
     () => computeSelfLearningStats(portfolio, symbol, activeSymbolModel),
     [portfolio, symbol, activeSymbolModel]
   );
+
+  const handleViewMode = (mode: ViewMode) => {
+    setViewMode(mode);
+    saveViewMode(mode);
+    if (mode === 'simple' && activeTab === 'backtest') setActiveTab('market');
+  };
 
   const handleCompleteLesson = (id: string) => {
     if (completedLessons.includes(id)) return;
@@ -88,21 +99,22 @@ export function App() {
   };
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof LineChart; badge?: string }> = [
-    { id: 'market', label: 'Biểu Đồ & AI', icon: LineChart },
+    { id: 'market', label: simple ? 'Xem thị trường' : 'Biểu Đồ & AI', icon: LineChart },
     {
       id: 'academy',
-      label: 'Học Viện & Từ Điển',
+      label: simple ? 'Học cơ bản' : 'Học Viện & Từ Điển',
       icon: GraduationCap,
       badge: `${completedLessons.length}/6`,
     },
     {
       id: 'paper',
-      label: 'Giả Lập & AI Tự Học',
+      label: simple ? 'Tập mua bán' : 'Giả Lập & AI Tự Học',
       icon: Briefcase,
       badge: stats.openCount > 0 ? `${stats.openCount}` : undefined,
     },
     { id: 'backtest', label: 'Kiểm Chứng Backtest', icon: FlaskConical },
   ];
+  const visibleNavItems = simple ? navItems.filter((item) => item.id !== 'backtest') : navItems;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -118,14 +130,16 @@ export function App() {
                 StockSense Academy
               </h1>
               <p className="text-[11px] text-slate-400">
-                Học &amp; Thực Hành Chứng Khoán Thông Minh (VN • Mỹ • Crypto • AI Tự Học 1 Mã)
+                {simple
+                  ? 'Học chứng khoán bằng tiền ảo'
+                  : 'Học & Thực Hành Chứng Khoán Thông Minh (VN • Mỹ • Crypto • AI Tự Học 1 Mã)'}
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
             <nav className="flex flex-wrap items-center gap-1">
-              {navItems.map((item) => {
+              {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
                 return (
@@ -154,7 +168,26 @@ export function App() {
               })}
             </nav>
 
-            <button
+            <div
+              role="group"
+              aria-label="Chế độ hiển thị"
+              className="flex rounded-xl border border-slate-700 p-0.5 text-xs"
+            >
+              {(['simple', 'pro'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  aria-pressed={viewMode === mode}
+                  onClick={() => handleViewMode(mode)}
+                  className={`rounded-lg px-3 py-1.5 font-medium ${
+                    viewMode === mode ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {mode === 'simple' ? 'Dễ hiểu' : 'Chuyên sâu'}
+                </button>
+              ))}
+            </div>
+
+            {!simple && <button
               onClick={() => setShowAIModal(true)}
               className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
                 aiSettings.apiKey
@@ -166,7 +199,7 @@ export function App() {
               {aiSettings.apiKey
                 ? `AI: ${aiSettings.provider.toUpperCase()}`
                 : 'API Gemini / Claude'}
-            </button>
+            </button>}
           </div>
         </div>
       </header>
@@ -175,6 +208,9 @@ export function App() {
       <main className="mx-auto max-w-7xl px-4 py-6">
         {activeTab === 'market' && (
           <MarketLab
+            simple={simple}
+            equity={stats.equity}
+            onGoToPaper={() => setActiveTab('paper')}
             symbol={symbol}
             onSymbolChange={setSymbol}
             aiSettings={aiSettings}
@@ -199,6 +235,8 @@ export function App() {
 
         {activeTab === 'paper' && (
           <PaperTradingLab
+            simple={simple}
+            onGoToMarket={() => setActiveTab('market')}
             activeSymbol={symbol}
             onActiveSymbolChange={setSymbol}
             symbolModels={symbolModels}
