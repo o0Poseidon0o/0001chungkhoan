@@ -50,6 +50,8 @@ export interface ChartMarker {
   kind: 'swing' | 'signal' | string;
 }
 
+export type MarketState = 'REGULAR' | 'PRE' | 'POST' | 'BREAK' | 'CLOSED';
+
 export interface TickData {
   symbol: string;
   bid: number;
@@ -61,6 +63,10 @@ export interface TickData {
   tick_value?: number;
   tick_size?: number;
   time?: number;
+  market_state?: MarketState | null;
+  ext_price?: number | null;
+  change_pct?: number | null;
+  delay_min?: number;
 }
 
 export interface SRLevel {
@@ -107,9 +113,9 @@ export interface AnalysisData {
   tick: TickData;
   session: {
     code: string;
-    label: string;
-    hint?: string;
-    detail?: string;
+    name: string;
+    note?: string;
+    vn_time?: string;
   };
   verdict: 'STRONG_BUY' | 'BUY' | 'NEUTRAL' | 'SELL' | 'STRONG_SELL';
   verdict_label: string;

@@ -3,16 +3,54 @@ import {
   createChart,
   ColorType,
   LineStyle,
+  type IChartApi,
+  type ISeriesApi,
+  type LogicalRange,
   type SeriesMarker,
+  TickMarkType,
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { Info } from 'lucide-react';
 import { formatPrice } from '../store/localStore';
-import type { AnalysisData } from '../types';
+import type { AnalysisData, CandlePoint, TickData } from '../types';
+
+const TF_SECONDS: Record<string, number> = {
+  M1: 60,
+  M5: 300,
+  M15: 900,
+  M30: 1800,
+  H1: 3600,
+  H4: 14400,
+  D1: 86400,
+};
+
+// The library prints UTC by default; show Vietnam time everywhere
+const vnFormat = (options: Intl.DateTimeFormatOptions) => {
+  const formatter = new Intl.DateTimeFormat('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    hourCycle: 'h23',
+    ...options,
+  });
+  return (time: Time) => formatter.format(new Date(Number(time) * 1000));
+};
+const vnClock = vnFormat({ hour: '2-digit', minute: '2-digit' });
+const vnDay = vnFormat({ day: '2-digit', month: '2-digit' });
+const vnMonth = vnFormat({ month: '2-digit', year: 'numeric' });
+const vnYear = vnFormat({ year: 'numeric' });
+const vnFull = vnFormat({ day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+
+const VN_LOCALIZATION = { timeFormatter: vnFull };
+const vnTickMark = (time: Time, type: TickMarkType) => {
+  if (type === TickMarkType.Year) return vnYear(time);
+  if (type === TickMarkType.Month) return vnMonth(time);
+  if (type === TickMarkType.DayOfMonth) return vnDay(time);
+  return vnClock(time);
+};
 
 interface Props {
   analysis: AnalysisData;
+  liveTick?: TickData | null;
   showEmas: boolean;
   showLevels: boolean;
   showTrendlines: boolean;
@@ -22,6 +60,7 @@ interface Props {
 
 export function CandlestickChart({
   analysis,
+  liveTick,
   showEmas,
   showLevels,
   showTrendlines,
@@ -31,12 +70,15 @@ export function CandlestickChart({
   const mainRef = useRef<HTMLDivElement | null>(null);
   const rsiRef = useRef<HTMLDivElement | null>(null);
   const macdRef = useRef<HTMLDivElement | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const liveCandleRef = useRef<CandlePoint | null>(null);
+  const savedViewRef = useRef<{ key: string; range: LogicalRange | null }>({ key: '', range: null });
 
   useEffect(() => {
     const el = mainRef.current;
     if (!el) return;
 
-    const chart = createChart(el, {
+    const chart: IChartApi = createChart(el, {
       layout: {
         background: { type: ColorType.Solid, color: '#0f172a' },
         textColor: '#94a3b8',
@@ -49,7 +91,9 @@ export function CandlestickChart({
       height: 430,
       crosshair: { mode: 0 },
       rightPriceScale: { borderColor: '#334155' },
+      localization: VN_LOCALIZATION,
       timeScale: {
+        tickMarkFormatter: vnTickMark,
         borderColor: '#334155',
         timeVisible: true,
         secondsVisible: false,
@@ -72,6 +116,9 @@ export function CandlestickChart({
       close: c.close,
     }));
     candleSeries.setData(candles);
+    candleSeriesRef.current = candleSeries;
+    const lastCandle = analysis.chart.candles[analysis.chart.candles.length - 1];
+    liveCandleRef.current = lastCandle ? { ...lastCandle } : null;
 
     if (showMarkers && analysis.chart.markers?.length) {
       const markers: SeriesMarker<Time>[] = analysis.chart.markers.map((m) => ({
@@ -183,7 +230,13 @@ export function CandlestickChart({
       }
     }
 
-    chart.timeScale().fitContent();
+    // Background refreshes rebuild the chart: keep the user's zoom/scroll for the same symbol
+    const viewKey = `${analysis.symbol}|${analysis.entry_tf}`;
+    if (savedViewRef.current.key === viewKey && savedViewRef.current.range) {
+      chart.timeScale().setVisibleLogicalRange(savedViewRef.current.range);
+    } else {
+      chart.timeScale().fitContent();
+    }
 
     const handleResize = () => {
       if (mainRef.current) chart.applyOptions({ width: mainRef.current.clientWidth });
@@ -191,9 +244,25 @@ export function CandlestickChart({
     window.addEventListener('resize', handleResize);
     return () => {
       window.removeEventListener('resize', handleResize);
+      savedViewRef.current = { key: viewKey, range: chart.timeScale().getVisibleLogicalRange() };
+      candleSeriesRef.current = null;
       chart.remove();
     };
   }, [analysis, showEmas, showLevels, showTrendlines, showMarkers]);
+
+  // Move the newest candle with every live tick (new bars arrive with the next analysis refresh)
+  useEffect(() => {
+    const series = candleSeriesRef.current;
+    const candle = liveCandleRef.current;
+    if (!series || !candle || !liveTick?.time) return;
+    if (liveTick.market_state && liveTick.market_state !== 'REGULAR') return;
+    const barSeconds = TF_SECONDS[analysis.entry_tf] ?? 900;
+    if (liveTick.time < candle.time || liveTick.time >= candle.time + barSeconds) return;
+    candle.close = liveTick.bid;
+    candle.high = Math.max(candle.high, liveTick.bid);
+    candle.low = Math.min(candle.low, liveTick.bid);
+    series.update({ ...candle, time: candle.time as UTCTimestamp });
+  }, [liveTick, analysis, showEmas, showLevels, showTrendlines, showMarkers]);
 
   // Sub-charts: RSI (14) and MACD Histogram
   useEffect(() => {
@@ -208,7 +277,8 @@ export function CandlestickChart({
         width: el.clientWidth,
         height: 120,
         rightPriceScale: { borderColor: '#334155' },
-        timeScale: { borderColor: '#334155', timeVisible: true, secondsVisible: false },
+        localization: VN_LOCALIZATION,
+        timeScale: { tickMarkFormatter: vnTickMark, borderColor: '#334155', timeVisible: true, secondsVisible: false },
       });
       const rsiSeries = rsiChart.addLineSeries({ color: '#38bdf8', lineWidth: 2, title: 'RSI 14' });
       rsiSeries.setData(
@@ -249,7 +319,8 @@ export function CandlestickChart({
         width: el.clientWidth,
         height: 110,
         rightPriceScale: { borderColor: '#334155' },
-        timeScale: { borderColor: '#334155', timeVisible: true, secondsVisible: false },
+        localization: VN_LOCALIZATION,
+        timeScale: { tickMarkFormatter: vnTickMark, borderColor: '#334155', timeVisible: true, secondsVisible: false },
       });
       const hist = macdChart.addHistogramSeries({ title: 'MACD Hist' });
       hist.setData(

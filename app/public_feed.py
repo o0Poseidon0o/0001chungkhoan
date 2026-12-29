@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import datetime as dt
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 import pandas as pd
+
+from app.config import TIMEFRAME_MINUTES
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ExnessGoldAnalyzer/1.2"
 
@@ -747,6 +750,50 @@ def _infer_digits_from_price(price: float, default_digits: int) -> int:
     return default_digits
 
 
+YAHOO_BASES = (
+    "https://query1.finance.yahoo.com",
+    "https://query2.finance.yahoo.com",
+)
+
+# Seconds per intraday bar as returned by Yahoo (H4 is built from 60m bars)
+YAHOO_BAR_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 3600}
+
+# A quote older than this while the exchange is "open" means a holiday / halt
+QUOTE_STALE_AFTER = 3600
+
+
+def _yahoo_market_state(meta: Dict[str, Any], now_ts: int) -> str:
+    """REGULAR | PRE | POST | CLOSED, from the exchange's own trading calendar."""
+    periods = meta.get("currentTradingPeriod") or {}
+
+    def _inside(name: str) -> bool:
+        p = periods.get(name) or {}
+        return int(p.get("start") or 0) <= now_ts < int(p.get("end") or 0)
+
+    if _inside("regular"):
+        age = now_ts - int(meta.get("regularMarketTime") or 0)
+        opened = now_ts - int(periods["regular"]["start"])
+        # Just after the open the last trade may still be yesterday's (delayed feeds)
+        return "REGULAR" if age <= QUOTE_STALE_AFTER or opened < 1200 else "CLOSED"
+    if _inside("pre"):
+        return "PRE"
+    if _inside("post"):
+        return "POST"
+    return "CLOSED"
+
+
+def _vn_market_state(last_bar_ts: int, now_ts: int) -> str:
+    """HOSE hours 09:00-11:30 & 13:00-15:00 (UTC+7); no bar today means a holiday."""
+    tz = dt.timezone(dt.timedelta(hours=7))
+    now = dt.datetime.fromtimestamp(now_ts, tz)
+    minutes = now.hour * 60 + now.minute
+    if now.weekday() >= 5 or not (540 <= minutes < 900):
+        return "CLOSED"
+    if dt.datetime.fromtimestamp(last_bar_ts, tz).date() != now.date() and minutes >= 560:
+        return "CLOSED"
+    return "BREAK" if 690 <= minutes < 780 else "REGULAR"
+
+
 BINANCE_BASES = (
     "https://data-api.binance.vision",
     "https://api.binance.com",
@@ -798,6 +845,56 @@ class PublicMarketFeed:
         with self._lock:
             self._cache[key] = (time.time(), value)
 
+    def _yahoo_chart(self, yahoo_symbol: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        """GET the Yahoo chart API, trying the second host when the first one refuses."""
+        last_exc: Optional[Exception] = None
+        for base in YAHOO_BASES:
+            try:
+                resp = self._http.get(f"{base}/v8/finance/chart/{yahoo_symbol}", params=params)
+                resp.raise_for_status()
+                results = (resp.json().get("chart") or {}).get("result") or []
+                if results:
+                    return results[0]
+                last_exc = ValueError(f"Không tìm thấy dữ liệu Yahoo Finance cho mã '{yahoo_symbol}'")
+            except Exception as exc:
+                last_exc = exc
+        raise last_exc or ValueError(f"Yahoo Finance không phản hồi cho mã '{yahoo_symbol}'")
+
+    def _fetch_yahoo_quote(self, yahoo_symbol: str) -> Optional[Dict[str, Any]]:
+        """Latest traded price + market state. Small payload, refreshed every ~2s."""
+        cache_key = f"yf_quote:{yahoo_symbol}"
+        meta = self._get_cached(cache_key, ttl=2.0)
+        if meta is None:
+            try:
+                meta = self._yahoo_chart(
+                    yahoo_symbol, {"interval": "1d", "range": "1d", "includePrePost": "true"}
+                ).get("meta") or {}
+                if not meta.get("regularMarketPrice"):
+                    return None
+                self._set_cached(cache_key, meta)
+            except Exception:
+                # Short outage / rate limit: reuse the last quote (it keeps its real timestamp)
+                meta = self._get_cached(cache_key, ttl=120.0)
+                if meta is None:
+                    return None
+
+        now_ts = int(time.time())
+        price = float(meta["regularMarketPrice"])
+        ts = int(meta.get("regularMarketTime") or now_ts)
+        state = _yahoo_market_state(meta, now_ts)
+        ext = meta.get("fulldayPrice")
+        change = meta.get("regularMarketChangePercent")
+        lag = now_ts - ts
+        return {
+            "price": price,
+            "time": ts,
+            "market_state": state,
+            "ext_price": float(ext) if ext and state != "REGULAR" and meta.get("hasPrePostMarketData") else None,
+            "change_pct": round(float(change), 2) if change is not None else None,
+            # CME/ICE futures and indices are ~10 minutes late on the free feed
+            "delay_min": round(lag / 60) if state == "REGULAR" and 300 <= lag <= QUOTE_STALE_AFTER else 0,
+        }
+
     def _fetch_binance_tick(self, binance_symbol: str, spec: Dict[str, Any]) -> Dict[str, Any]:
         cache_key = f"bn_tick:{binance_symbol}"
         cached = self._get_cached(cache_key, ttl=0.4)
@@ -845,6 +942,7 @@ class PublicMarketFeed:
                 "provider_label": f"Yahoo Crypto 24/7 ({yf_sym})",
                 "ws_binance_symbol": None,
                 "market_closed": False,
+                "market_state": "REGULAR",
             }
             self._set_cached(cache_key, tick)
             return dict(tick)
@@ -876,6 +974,7 @@ class PublicMarketFeed:
             "provider_label": f"Binance Live 24/7 ({binance_symbol})",
             "ws_binance_symbol": binance_symbol,
             "market_closed": False,
+            "market_state": "REGULAR",
         }
         self._set_cached(cache_key, tick)
         return dict(tick)
@@ -964,7 +1063,7 @@ class PublicMarketFeed:
         cache_key = f"dnse_chart:{vn_ticker}:{tf_up}"
         cached = self._get_cached(cache_key, ttl=ttl)
         if cached is not None:
-            return cached.copy()
+            return cached.tail(count).reset_index(drop=True)
 
         now_ts = int(time.time())
         from_ts = now_ts - lookback_days * 86400
@@ -1036,31 +1135,33 @@ class PublicMarketFeed:
             ).astype("int64")
             df = agg[["time", "open", "high", "low", "close", "tick_volume"]].reset_index(drop=True)
 
-        df = df.tail(count).reset_index(drop=True)
         self._set_cached(cache_key, df)
-        return df.copy()
+        return df.tail(count).reset_index(drop=True)
 
     def _fetch_yahoo_candles(
         self, yahoo_symbol: str, tf: str, count: int = 1000
     ) -> pd.DataFrame:
         interval, period = YAHOO_INTERVAL_MAP.get(tf.upper(), ("15m", "1mo"))
         cache_key = f"yf_chart:{yahoo_symbol}:{tf.upper()}"
+        # The cache always holds the FULL history; each caller trims its own copy.
         cached = self._get_cached(cache_key, ttl=15.0)
         if cached is not None:
-            return cached.copy()
+            return cached.tail(count).reset_index(drop=True)
 
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}"
-        resp = self._http.get(url, params={"interval": interval, "range": period})
-        # Fallback if a specific symbol doesn't support 1mo at 5m
-        if resp.status_code != 200 and period == "1mo":
-            resp = self._http.get(url, params={"interval": interval, "range": "5d"})
-        resp.raise_for_status()
-        body = resp.json()
-        results = body.get("chart", {}).get("result") or []
-        if not results:
-            raise ValueError(f"Không tìm thấy dữ liệu Yahoo Finance cho mã '{yahoo_symbol}'")
+        try:
+            try:
+                res = self._yahoo_chart(yahoo_symbol, {"interval": interval, "range": period})
+            except Exception:
+                # Fallback if a specific symbol doesn't support 1mo at 5m
+                if period != "1mo":
+                    raise
+                res = self._yahoo_chart(yahoo_symbol, {"interval": interval, "range": "5d"})
+        except Exception:
+            stale = self._get_cached(cache_key, ttl=600.0)
+            if stale is not None:
+                return stale.tail(count).reset_index(drop=True)
+            raise
 
-        res = results[0]
         timestamps = res.get("timestamp") or []
         quote = (res.get("indicators", {}).get("quote") or [{}])[0]
         opens = quote.get("open") or []
@@ -1089,6 +1190,24 @@ class PublicMarketFeed:
         if not records:
             raise ValueError(f"Không có dữ liệu nến hợp lệ cho {yahoo_symbol} ({tf})")
 
+        # Yahoo appends the latest trade as an extra flat "bar" that is not on the bar grid.
+        # Fold it into the real bar, otherwise the unfinished candle is treated as closed.
+        bar_sec = YAHOO_BAR_SECONDS.get(tf.upper())
+        if bar_sec and len(records) >= 2:
+            prev, last = records[-2], records[-1]
+            gap = last["time"] - prev["time"]
+            is_trade = (
+                last["tick_volume"] == 0
+                and last["open"] == last["high"] == last["low"] == last["close"]
+                and last["time"] == int((res.get("meta") or {}).get("regularMarketTime") or 0)
+            )
+            at_close = gap == bar_sec and _yahoo_market_state(res.get("meta") or {}, int(time.time())) != "REGULAR"
+            if is_trade and (0 < gap < bar_sec or at_close):
+                prev["high"] = max(prev["high"], last["close"])
+                prev["low"] = min(prev["low"], last["close"])
+                prev["close"] = last["close"]
+                records.pop()
+
         df = pd.DataFrame(records).drop_duplicates(subset=["time"]).sort_values("time").reset_index(drop=True)
 
         if tf.upper() == "H4":
@@ -1112,9 +1231,8 @@ class PublicMarketFeed:
             ).astype("int64")
             df = agg[["time", "open", "high", "low", "close", "tick_volume"]].reset_index(drop=True)
 
-        df = df.tail(count).reset_index(drop=True)
         self._set_cached(cache_key, df)
-        return df.copy()
+        return df.tail(count).reset_index(drop=True)
 
     def get_bundle(
         self,
@@ -1169,6 +1287,8 @@ class PublicMarketFeed:
             last_close = float(entry_df["close"].iloc[-1])
             last_bar_ts = int(entry_df["time"].iloc[-1])
             now_ts = int(time.time())
+            extra: Dict[str, Any] = {}
+            yq = None if (sq_quote is not None or used_dnse) else self._fetch_yahoo_quote(yf_sym)
 
             if sq_quote is not None:
                 bid = round(float(sq_quote["bid"]), digits)
@@ -1186,14 +1306,25 @@ class PublicMarketFeed:
                 ask = round(last_close, 0)
                 basis_offset = 0.0
                 tick_ts = last_bar_ts
-                market_closed = (now_ts - last_bar_ts) > 7200
+                extra["market_state"] = _vn_market_state(last_bar_ts, now_ts)
+                market_closed = extra["market_state"] == "CLOSED"
                 provider_label = f"DNSE Real-Time ({yf_sym.replace('.VN', '')} • HOSE/VN)"
+            elif yq is not None:
+                bid = round(yq["price"], digits)
+                ask = round(yq["price"] + point * 5, digits)
+                basis_offset = 0.0
+                tick_ts = yq["time"]
+                extra = {k: yq[k] for k in ("market_state", "ext_price", "change_pct", "delay_min")}
+                market_closed = yq["market_state"] != "REGULAR"
+                provider_label = f"Yahoo Finance ({yf_sym})"
             else:
                 bid = round(last_close, digits)
                 ask = round(last_close + point * 5, digits)
                 basis_offset = 0.0
                 tick_ts = last_bar_ts
-                market_closed = (now_ts - last_bar_ts) > 7200
+                # last_bar_ts is the bar's START, so allow for the bar's own length
+                bar_len = TIMEFRAME_MINUTES.get(entry_tf.upper(), 15) * 60
+                market_closed = (now_ts - last_bar_ts) > 7200 + bar_len
                 provider_label = f"Yahoo Finance ({yf_sym})"
 
             spread_price = round(max(ask - bid, 0.0), digits)
@@ -1216,6 +1347,8 @@ class PublicMarketFeed:
                 "provider_label": provider_label,
                 "ws_binance_symbol": None,
                 "market_closed": market_closed,
+                "market_state": "CLOSED" if market_closed else "REGULAR",
+                **extra,
             }
             if market_closed:
                 source_note = (
@@ -1272,6 +1405,7 @@ class PublicMarketFeed:
                     "digits": digits,
                     "point": point,
                     "time": int(sq.get("ts", time.time())),
+                    "market_state": "REGULAR" if time.time() - sq["ts"] <= 7200 else "CLOSED",
                     "tick_value": float(spec["tick_value"]),
                     "tick_size": float(spec["tick_size"]),
                     "ws_binance_symbol": None,
@@ -1292,6 +1426,7 @@ class PublicMarketFeed:
                     "digits": 0,
                     "point": 1.0,
                     "time": int(vn_df["time"].iloc[-1]),
+                    "market_state": _vn_market_state(int(vn_df["time"].iloc[-1]), int(time.time())),
                     "tick_value": float(spec["tick_value"]),
                     "tick_size": float(spec["tick_size"]),
                     "ws_binance_symbol": None,
@@ -1299,24 +1434,30 @@ class PublicMarketFeed:
             except Exception:
                 pass
 
-        # Fallback to latest cached Yahoo candle close
-        df = self._fetch_yahoo_candles(spec["yahoo"], "M15", count=10)
-        last_close = round(float(df["close"].iloc[-1]), digits)
-        ask_val = round(last_close + point * 5, digits)
-        spread_price = round(max(ask_val - last_close, 0.0), digits)
-        spread_points = int(round(spread_price / point)) if point > 0 else 0
+        # US stocks, indices, oil...: latest trade; candle close only if the quote is unavailable
+        yq = self._fetch_yahoo_quote(spec["yahoo"])
+        if yq is None:
+            df = self._fetch_yahoo_candles(spec["yahoo"], "M15", count=10)
+            yq = {"price": float(df["close"].iloc[-1]), "time": int(df["time"].iloc[-1])}
+        bid = round(yq["price"], digits)
+        ask = round(bid + point * 5, digits)
+        spread_price = round(max(ask - bid, 0.0), digits)
         return {
             "symbol": spec["name"],
-            "bid": last_close,
-            "ask": ask_val,
-            "spread_points": spread_points,
+            "bid": bid,
+            "ask": ask,
+            "spread_points": int(round(spread_price / point)) if point > 0 else 0,
             "spread_price": spread_price,
             "digits": digits,
             "point": point,
-            "time": int(df["time"].iloc[-1]),
+            "time": yq["time"],
             "tick_value": float(spec["tick_value"]),
             "tick_size": float(spec["tick_size"]),
             "ws_binance_symbol": None,
+            "market_state": yq.get("market_state"),
+            "ext_price": yq.get("ext_price"),
+            "change_pct": yq.get("change_pct"),
+            "delay_min": yq.get("delay_min", 0),
         }
 
     def list_categories(self) -> List[Dict[str, str]]:

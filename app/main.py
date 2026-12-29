@@ -6,7 +6,7 @@ import threading
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -292,6 +292,7 @@ def api_scan(
 
 @app.get("/api/analysis")
 def api_analysis(
+    response: Response,
     symbol: str = Query(default=DEFAULT_SYMBOL_QUERY, max_length=32),
     entry_tf: str = Query(default=DEFAULT_CONFIG.entry_tf),
     trend_tf: str = Query(default=DEFAULT_CONFIG.trend_tf),
@@ -407,6 +408,8 @@ def api_analysis(
             risk_pct=risk_pct,
         )
         new_alert = alert_manager.evaluate(analysis, is_demo=False)
+        # Let Vercel's CDN share one answer between viewers (keeps Yahoo from rate-limiting us)
+        response.headers["Cache-Control"] = "public, max-age=0, s-maxage=10"
         return {
             "connected": True,
             "active_source": effective_source,
@@ -454,6 +457,7 @@ def api_analysis(
 
 @app.get("/api/tick")
 def api_tick(
+    response: Response,
     symbol: str = Query(default=DEFAULT_SYMBOL_QUERY, max_length=32),
     source: str = Query(default="auto"),
     offset: float = Query(default=0.0),
@@ -490,6 +494,7 @@ def api_tick(
     if not tick:
         raise HTTPException(status_code=503, detail="Chưa lấy được tick giá.")
 
+    response.headers["Cache-Control"] = "public, max-age=0, s-maxage=2"
     digits = int(tick.get("digits", 2))
     if abs(offset) > 0:
         tick = dict(tick)
@@ -500,6 +505,7 @@ def api_tick(
 
 @app.get("/api/quotes")
 def api_quotes(
+    response: Response,
     symbols: str = Query(default="", max_length=400),
 ) -> Dict[str, Any]:
     """Batch live tick endpoint for browser-persisted paper trading portfolios."""
@@ -519,6 +525,8 @@ def api_quotes(
         for sym, tick in pool.map(_fetch_one, unique_syms):
             if tick is not None:
                 quotes[sym] = tick
+    if quotes:
+        response.headers["Cache-Control"] = "public, max-age=0, s-maxage=3"
     return {"quotes": quotes}
 
 
@@ -817,6 +825,9 @@ def api_ai_get_settings() -> Dict[str, Any]:
 
 @app.post("/api/ai/settings")
 def api_ai_update_settings(req: AISettingsUpdateRequest) -> Dict[str, Any]:
+    # Server-wide settings: on a public deployment any visitor could redirect the owner's API key.
+    if os.environ.get("VERCEL"):
+        raise HTTPException(status_code=403, detail="Trên bản web, API key chỉ lưu trong trình duyệt của bạn.")
     updated = ai_settings.update(
         provider=req.provider,
         api_key=req.api_key,

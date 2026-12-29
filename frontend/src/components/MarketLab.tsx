@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -29,10 +29,12 @@ import type {
   AnalysisResponse,
   LocalAISettings,
   MarketCategory,
+  MarketState,
   ScanItem,
   SelfLearningStats,
   SymbolItem,
   SymbolLearnedModel,
+  TickData,
 } from '../types';
 
 interface Props {
@@ -52,6 +54,27 @@ const TF_PRESETS = [
   { label: 'Lướt sóng (M15 / H1)', entry: 'M15', trend: 'H1' },
   { label: 'Siêu ngắn (M5 / M15)', entry: 'M5', trend: 'M15' },
 ];
+
+const MARKET_STATE_BADGE: Record<MarketState, { text: string; cls: string }> = {
+  REGULAR: { text: '🟢 Đang giao dịch', cls: 'bg-emerald-500/15 text-emerald-300' },
+  PRE: { text: '🟡 Trước giờ mở cửa', cls: 'bg-amber-500/15 text-amber-300' },
+  POST: { text: '🟡 Sau giờ đóng cửa', cls: 'bg-amber-500/15 text-amber-300' },
+  BREAK: { text: '🟡 Nghỉ trưa', cls: 'bg-amber-500/15 text-amber-300' },
+  CLOSED: { text: '🔴 Thị trường đóng cửa', cls: 'bg-rose-500/15 text-rose-300' },
+};
+
+const formatVnTime = (ts?: number) =>
+  ts
+    ? new Date(ts * 1000).toLocaleString('vi-VN', {
+        timeZone: 'Asia/Ho_Chi_Minh',
+        hour12: false,
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      })
+    : '';
 
 const QUICK_AI_QUESTIONS = [
   'Các đường trên biểu đồ hiện tại đang nói lên điều gì?',
@@ -94,9 +117,10 @@ export function MarketLab({
 
   // Live 5s auto-refresh state
   const [autoLive, setAutoLive] = useState<boolean>(true);
-  const [liveBid, setLiveBid] = useState<number | null>(null);
+  const [liveTick, setLiveTick] = useState<TickData | null>(null);
+  const [liveFailed, setLiveFailed] = useState<boolean>(false);
   const [liveDirection, setLiveDirection] = useState<'up' | 'down' | 'flat'>('flat');
-  const [lastTickTime, setLastTickTime] = useState<string>('');
+  const requestIdRef = useRef(0);
 
   // AI Tutor state
   const [aiLoading, setAiLoading] = useState<boolean>(false);
@@ -118,9 +142,19 @@ export function MarketLab({
       .catch(() => {});
   }, []);
 
-  const loadAnalysis = async (sym = symbol, etf = entryTf, ttf = trendTf, isDemo = demoMode) => {
-    setLoading(true);
-    setError('');
+  // silent = background refresh: keeps the current chart on screen and ignores failures
+  const loadAnalysis = async (
+    sym = symbol,
+    etf = entryTf,
+    ttf = trendTf,
+    isDemo = demoMode,
+    silent = false
+  ) => {
+    const requestId = ++requestIdRef.current;
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const res = await getAnalysis({
         symbol: sym,
@@ -130,47 +164,72 @@ export function MarketLab({
         risk_pct: riskPct,
         demo: isDemo,
       });
+      // A slower answer for a previously selected symbol must not replace the current one
+      if (requestId !== requestIdRef.current) return;
       setData(res);
+      setError('');
     } catch (err) {
+      if (silent || requestId !== requestIdRef.current) return;
       setError(err instanceof Error ? err.message : 'Không tải được dữ liệu thị trường.');
     } finally {
-      setLoading(false);
+      if (requestId === requestIdRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
     loadAnalysis(symbol, entryTf, trendTf, demoMode);
     setAiRes(null);
-    setLiveBid(null);
+    setLiveTick(null);
+    setLiveFailed(false);
     setLiveDirection('flat');
-    setLastTickTime('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol, entryTf, trendTf, demoMode]);
 
+  const hasAnalysis = Boolean(data?.analysis);
+
   useEffect(() => {
-    if (!autoLive || !data?.analysis) return;
+    if (!autoLive || !hasAnalysis) return;
     let cancelled = false;
+    let failures = 0;
     const poll = async () => {
+      if (document.hidden) return;
       try {
         const tick = await getLiveTick(symbol, demoMode);
         if (cancelled) return;
-        setLiveBid((prev) => {
-          if (prev !== null && tick.bid !== prev) {
-            setLiveDirection(tick.bid > prev ? 'up' : 'down');
+        failures = 0;
+        setLiveFailed(false);
+        setLiveTick((prev) => {
+          if (prev && tick.bid !== prev.bid) {
+            setLiveDirection(tick.bid > prev.bid ? 'up' : 'down');
           }
-          return tick.bid;
+          return tick;
         });
-        setLastTickTime(new Date().toLocaleTimeString('vi-VN', { hour12: false }));
       } catch {
-        // silent retry
+        failures += 1;
+        if (!cancelled && failures >= 3) setLiveFailed(true);
       }
     };
+    poll();
     const timer = window.setInterval(poll, 5000);
+    document.addEventListener('visibilitychange', poll);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
     };
-  }, [autoLive, symbol, demoMode, data?.analysis]);
+  }, [autoLive, symbol, demoMode, hasAnalysis]);
+
+  // While the market trades, reload candles + indicators every minute so new bars appear
+  const marketState = liveTick?.market_state ?? null;
+  useEffect(() => {
+    if (!autoLive || demoMode || !hasAnalysis) return;
+    if (marketState && marketState !== 'REGULAR') return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) loadAnalysis(symbol, entryTf, trendTf, false, true);
+    }, 60000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoLive, demoMode, hasAnalysis, marketState, symbol, entryTf, trendTf, riskPct]);
 
   const handleRunAI = async (customQ?: string) => {
     setAiLoading(true);
@@ -211,14 +270,22 @@ export function MarketLab({
     if (!data?.analysis) return;
     const a = data.analysis;
     const digits = a.tick.digits ?? 2;
-    const entry = dir === 'BUY' ? a.tick.ask : a.tick.bid;
+    const priceNow = chartTick ?? a.tick;
+    const entry = dir === 'BUY' ? priceNow.ask : priceNow.bid;
     const atr = Math.max(a.indicators.atr || entry * 0.015, entry * 0.005);
     const plan = a.trade_plan;
     const rr = useLearnedParams && symbolModel ? symbolModel.learned_rules.tp_rr : 1.5;
     const chosenRisk =
       useLearnedParams && symbolModel ? symbolModel.learned_rules.recommended_risk_pct : riskPct;
 
-    const usePlan = !useLearnedParams && plan.active && plan.direction === dir && plan.sl && plan.tp1;
+    // The live price may already have moved past the plan's SL/TP
+    const planStillValid =
+      plan.sl && plan.tp1
+        ? dir === 'BUY'
+          ? plan.sl < entry && entry < plan.tp1
+          : plan.tp1 < entry && entry < plan.sl
+        : false;
+    const usePlan = !useLearnedParams && plan.active && plan.direction === dir && planStillValid;
     const slDist = atr * 1.5;
     const sl = usePlan
       ? Number(plan.sl)
@@ -255,6 +322,11 @@ export function MarketLab({
 
   const filteredSymbols = allSymbols.filter((s) => s.category === activeCategory);
   const analysis = data?.analysis;
+  // Ignore the tick while the previous symbol's analysis is still on screen
+  const chartTick =
+    !demoMode && analysis && liveTick && liveTick.symbol === analysis.symbol ? liveTick : null;
+  const shownTick = (demoMode ? liveTick : chartTick) ?? analysis?.tick;
+  const stateBadge = shownTick?.market_state ? MARKET_STATE_BADGE[shownTick.market_state] : null;
 
   const verdictBadgeClass = (verdict?: string) => {
     if (verdict === 'STRONG_BUY' || verdict === 'BUY')
@@ -514,6 +586,7 @@ export function MarketLab({
           <div className="space-y-5 lg:col-span-8">
             <CandlestickChart
               analysis={analysis}
+              liveTick={autoLive ? chartTick : null}
               showEmas={showEmas}
               showLevels={showLevels}
               showTrendlines={showTrendlines}
@@ -531,8 +604,13 @@ export function MarketLab({
                   </h3>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {stateBadge && (
+                    <span className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${stateBadge.cls}`}>
+                      {stateBadge.text}
+                    </span>
+                  )}
                   <span className="rounded-full bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300">
-                    {analysis.session.label}
+                    {analysis.session.name}
                   </span>
                   <span
                     className={`rounded-full border px-3 py-1 text-xs font-bold ${verdictBadgeClass(
@@ -626,7 +704,12 @@ export function MarketLab({
                 <div className="rounded-xl bg-slate-950/70 p-3">
                   <div className="flex items-center justify-between text-[11px] text-slate-400">
                     <span>Giá hiện tại</span>
-                    {lastTickTime && <span className="text-[10px] text-emerald-400">{lastTickTime}</span>}
+                    {shownTick?.change_pct != null && (
+                      <span className={shownTick.change_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                        {shownTick.change_pct >= 0 ? '+' : ''}
+                        {shownTick.change_pct.toFixed(2)}%
+                      </span>
+                    )}
                   </div>
                   <div
                     className={`mt-0.5 font-mono text-sm font-bold ${
@@ -637,8 +720,20 @@ export function MarketLab({
                           : 'text-white'
                     }`}
                   >
-                    {formatPrice(liveBid ?? analysis.tick.bid, analysis.tick.digits)}
+                    {formatPrice(shownTick?.bid, analysis.tick.digits)}
                   </div>
+                  {shownTick?.ext_price != null && (
+                    <div className="font-mono text-[11px] text-amber-300">
+                      Ngoài giờ: {formatPrice(shownTick.ext_price, analysis.tick.digits)}
+                    </div>
+                  )}
+                  <div className="text-[10px] text-slate-400">
+                    Khớp lúc {formatVnTime(shownTick?.time)} (giờ VN)
+                    {shownTick?.delay_min ? ` • nguồn trễ ~${shownTick.delay_min} phút` : ''}
+                  </div>
+                  {liveFailed && (
+                    <div className="text-[10px] text-rose-400">Mất kết nối giá live, đang thử lại...</div>
+                  )}
                   <div className="mt-0.5 truncate text-[10px] text-slate-500" title={data?.provider_label}>
                     {data?.provider_label}
                   </div>
